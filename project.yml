@@ -14,7 +14,7 @@ targets:
     info:
       path: AppInfo.plist
       properties:
-        CFBundleDisplayName: Колода
+        CFBundleDisplayName: Poch Deck
         UILaunchScreen: {}
         UIBackgroundModes: [audio]
     entitlements:
@@ -34,7 +34,7 @@ targets:
     info:
       path: BroadcastInfo.plist
       properties:
-        CFBundleDisplayName: Колода
+        CFBundleDisplayName: Poch Deck
         NSExtension:
           NSExtensionPointIdentifier: com.apple.broadcast-services-upload
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
