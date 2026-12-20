@@ -1,0 +1,241 @@
+import SwiftUI
+import ReplayKit
+import UIKit
+import AVKit
+
+
+@main
+struct CRTrackerApp: App {
+    var body: some Scene { WindowGroup { ContentView() } }
+}
+
+struct ContentView: View {
+    @State private var key = Shared.loadSettings().apiKey
+    @State private var mode = Shared.loadSettings().mode
+    @State private var keyOK = false
+    @State private var checking = false
+    @State private var err = ""
+    @State private var captured = UIScreen.main.isCaptured
+    private let picker = PickerBox()
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                Text("Deck").font(.largeTitle.bold())
+                card {
+                    if keyOK {
+                        HStack {
+                            Text("Проверка RoyaleAPI пройдена")
+                            Spacer()
+                            Image(systemName: "checkmark.circle.fill").foregroundColor(.green).font(.title)
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Ключ API Clash Royale").font(.headline)
+                            SecureField("Вставь ключ", text: $key).textFieldStyle(.roundedBorder)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            if !err.isEmpty { Text(err).foregroundColor(.red).font(.footnote) }
+                            Button(checking ? "Проверяю…" : "Проверить ключ") { check() }
+                                .buttonStyle(.borderedProminent).disabled(key.isEmpty || checking)
+                        }
+                    }
+                }
+                card {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Запуск помощника").font(.title3.bold())
+                        step(1, "Включите трансляцию экрана", active: keyOK)
+                        big(captured ? "Трансляция идёт" : "Включить трансляцию", "record.circle", on: keyOK && !captured) { picker.tap() }
+                        Divider()
+                        step(2, "Откройте окно колоды", active: captured)
+                        PiPHost().frame(height: 120).background(Color.black).cornerRadius(10)
+                        big("Открыть окно колоды", "rectangle.on.rectangle", on: captured) { PiPManager.shared.start() }
+                    }
+                }
+                card {
+                    HStack {
+                        Text("Выберите режим")
+                        Spacer()
+                        Picker("", selection: $mode) {
+                            ForEach(0..<Shared.modes.count, id: \.self) { Text(Shared.modes[$0]).tag($0) }
+                        }.pickerStyle(.menu).onChange(of: mode) { _ in save() }
+                    }
+                }
+            }.padding()
+        }
+        .background(Color(.systemGroupedBackground))
+        .background(PickerHost(box: picker).frame(width: 1, height: 1))
+        .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
+            captured = UIScreen.main.isCaptured
+        }
+        .onAppear { if !key.isEmpty { check() } }
+    }
+
+    func save() { Shared.saveSettings(.init(apiKey: key, mode: mode)) }
+
+    func check() {
+        checking = true; err = ""; save()
+        let k = key
+        Task {
+            var ok = false
+            do { _ = try await CR.get("/locations?limit=1", key: k); ok = true }
+            catch { await MainActor.run { err = "Ключ не принят. Проверь токен и IP 45.79.218.79 в настройках ключа." } }
+            await MainActor.run { keyOK = ok; checking = false }
+        }
+    }
+
+    func card<C: View>(@ViewBuilder _ c: () -> C) -> some View {
+        c().padding(18).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.systemBackground)).cornerRadius(24)
+    }
+    func step(_ n: Int, _ t: String, active: Bool) -> some View {
+        HStack {
+            Text("\(n)").bold().foregroundColor(.white).frame(width: 34, height: 34)
+                .background(Circle().fill(active ? Color.blue : Color.gray))
+            Text(t).font(.headline).foregroundColor(active ? .primary : .gray)
+        }
+    }
+    func big(_ t: String, _ icon: String, on: Bool, _ a: @escaping () -> Void) -> some View {
+        Button(action: a) {
+            Label(t, systemImage: icon).font(.title3).frame(maxWidth: .infinity).padding(.vertical, 16)
+                .foregroundColor(on ? .white : .gray)
+                .background(Capsule().fill(on ? Color(red: 0.18, green: 0.27, blue: 0.6) : Color(.systemGray5)))
+        }.disabled(!on)
+    }
+}
+
+/// Системная кнопка записи экрана: прячем и нажимаем из своей кнопки
+final class PickerBox {
+    let view = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+    init() {
+        // ID расширения берём из самого пакета: AltStore/SideStore переписывают ID при подписи
+        if let dir = Bundle.main.builtInPlugInsURL,
+           let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil),
+           let appex = items.first(where: { $0.pathExtension == "appex" }),
+           let id = Bundle(url: appex)?.bundleIdentifier {
+            view.preferredExtension = id
+        }
+        view.showsMicrophoneButton = false
+    }
+    func tap() {
+        for s in view.subviews { (s as? UIButton)?.sendActions(for: .allTouchEvents) }
+    }
+}
+struct PickerHost: UIViewRepresentable {
+    let box: PickerBox
+    func makeUIView(context: Context) -> UIView { box.view }
+    func updateUIView(_ v: UIView, context: Context) {}
+}
+struct PiPHost: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView { PiPManager.shared.host }
+    func updateUIView(_ v: UIView, context: Context) {}
+}
+
+
+final class PiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDelegate {
+    static let shared = PiPManager()
+    let host = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 170))
+    private let layer = AVSampleBufferDisplayLayer()
+    private var pip: AVPictureInPictureController?
+    private var timer: Timer?
+    private var icons: [String: UIImage] = [:]
+    private let size = CGSize(width: 640, height: 340)
+
+    override init() {
+        super.init()
+        layer.frame = host.bounds
+        layer.videoGravity = .resizeAspect
+        host.layer.addSublayer(layer)
+    }
+
+    func start() {
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        if pip == nil {
+            let src = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: layer, playbackDelegate: self)
+            pip = AVPictureInPictureController(contentSource: src)
+            pip?.canStartPictureInPictureAutomaticallyFromInline = true
+        }
+        tick()
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { self.pip?.startPictureInPicture() }
+    }
+
+    private func tick() {
+        let s = Shared.load()
+        for c in s.cards { if let u = c.icon, icons[u] == nil { loadIcon(u) } }
+        if let sb = sampleBuffer(from: render(s)) {
+            if layer.status == .failed { layer.flush() }
+            layer.enqueue(sb)
+        }
+    }
+
+    private func loadIcon(_ u: String) {
+        icons[u] = UIImage()  // пометка «загружается»
+        guard let url = URL(string: u) else { return }
+        URLSession.shared.dataTask(with: url) { d, _, _ in
+            if let d, let i = UIImage(data: d) { DispatchQueue.main.async { self.icons[u] = i } }
+        }.resume()
+    }
+
+    private func render(_ s: Shared.State) -> UIImage {
+        let f = UIGraphicsImageRendererFormat(); f.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: f).image { _ in
+            UIColor(red: 0.06, green: 0.08, blue: 0.12, alpha: 1).setFill()
+            UIRectFill(CGRect(origin: .zero, size: size))
+            let white: [NSAttributedString.Key: Any] = [.font: UIFont.boldSystemFont(ofSize: 22), .foregroundColor: UIColor.white]
+            if s.cards.isEmpty {
+                (s.status as NSString).draw(at: CGPoint(x: 16, y: 150), withAttributes: white); return
+            }
+            let avg = Double(s.cards.compactMap { $0.elixir }.reduce(0, +)) / Double(max(s.cards.count, 1))
+            ("\(s.name) · \(s.clan) · ср. " + String(format: "%.1f", avg) as NSString)
+                .draw(at: CGPoint(x: 16, y: 8), withAttributes: white)
+            for (i, c) in s.cards.prefix(8).enumerated() {
+                let r = CGRect(x: 16 + CGFloat(i % 4) * 152, y: 48 + CGFloat(i / 4) * 144, width: 136, height: 128)
+                if let u = c.icon, let img = icons[u], img.size.width > 0 { img.draw(in: r) }
+                else {
+                    UIColor(white: 0.2, alpha: 1).setFill(); UIRectFill(r)
+                    (c.name as NSString).draw(at: CGPoint(x: r.minX + 6, y: r.midY - 8),
+                        withAttributes: [.font: UIFont.systemFont(ofSize: 15), .foregroundColor: UIColor.white])
+                }
+                UIColor(red: 0.84, green: 0.25, blue: 0.82, alpha: 1).setFill()
+                UIBezierPath(ovalIn: CGRect(x: r.minX, y: r.minY, width: 32, height: 32)).fill()
+                ("\(c.elixir ?? 0)" as NSString).draw(at: CGPoint(x: r.minX + 10, y: r.minY + 5),
+                    withAttributes: [.font: UIFont.boldSystemFont(ofSize: 18), .foregroundColor: UIColor.white])
+            }
+        }
+    }
+
+    private func sampleBuffer(from img: UIImage) -> CMSampleBuffer? {
+        guard let cg = img.cgImage else { return nil }
+        var pb: CVPixelBuffer?
+        CVPixelBufferCreate(nil, cg.width, cg.height, kCVPixelFormatType_32BGRA,
+            [kCVPixelBufferCGImageCompatibilityKey: true, kCVPixelBufferCGBitmapContextCompatibilityKey: true] as CFDictionary, &pb)
+        guard let pb else { return nil }
+        CVPixelBufferLockBaseAddress(pb, [])
+        let ctx = CGContext(data: CVPixelBufferGetBaseAddress(pb), width: cg.width, height: cg.height, bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(pb), space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        ctx?.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+        CVPixelBufferUnlockBaseAddress(pb, [])
+        var fmt: CMVideoFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pb, formatDescriptionOut: &fmt)
+        var t = CMSampleTimingInfo(duration: .invalid,
+            presentationTimeStamp: CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 1000), decodeTimeStamp: .invalid)
+        var sb: CMSampleBuffer?
+        CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: pb, formatDescription: fmt!, sampleTiming: &t, sampleBufferOut: &sb)
+        if let sb, let a = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true) as? [NSMutableDictionary] {
+            a.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
+        }
+        return sb
+    }
+
+    // MARK: AVPictureInPictureSampleBufferPlaybackDelegate
+    func pictureInPictureController(_ c: AVPictureInPictureController, setPlaying playing: Bool) {}
+    func pictureInPictureControllerTimeRangeForPlayback(_ c: AVPictureInPictureController) -> CMTimeRange {
+        CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
+    }
+    func pictureInPictureControllerIsPlaybackPaused(_ c: AVPictureInPictureController) -> Bool { false }
+    func pictureInPictureController(_ c: AVPictureInPictureController, didTransitionToRenderSize s: CMVideoDimensions) {}
+    func pictureInPictureController(_ c: AVPictureInPictureController, skipByInterval i: CMTime, completion h: @escaping () -> Void) { h() }
+}
