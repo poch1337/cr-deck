@@ -5,16 +5,24 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-      - run: brew install xcodegen ldid && xcodegen
-      - run: |
+      - name: Generate project
+        run: |
+          curl -sL -o xg.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+          unzip -q xg.zip -d xg
+          XG=$(find xg -type f -name xcodegen | head -1)
+          chmod +x "$XG"
+          "$XG"
+      - name: Build
+        run: |
           xcodebuild -project CRTracker.xcodeproj -scheme CRTracker -configuration Release \
             -sdk iphoneos -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
-      - run: |
+      - name: Package
+        run: |
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/CRTracker.app Payload/
-          ldid -SAppEnt.entitlements Payload/CRTracker.app/CRTracker
-          ldid -SBroadcastEnt.entitlements Payload/CRTracker.app/PlugIns/Broadcast.appex/Broadcast
+          codesign -f -s - --entitlements BroadcastEnt.entitlements Payload/CRTracker.app/PlugIns/Broadcast.appex
+          codesign -f -s - --entitlements AppEnt.entitlements Payload/CRTracker.app
           zip -qr CRTracker.ipa Payload
       - uses: actions/upload-artifact@v4
         with: { name: CRTracker-ipa, path: CRTracker.ipa }
