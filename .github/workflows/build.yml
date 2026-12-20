@@ -1,0 +1,20 @@
+name: Build IPA
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen ldid && xcodegen
+      - run: |
+          xcodebuild -project CRTracker.xcodeproj -scheme CRTracker -configuration Release \
+            -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/CRTracker.app Payload/
+          ldid -SAppEnt.entitlements Payload/CRTracker.app/CRTracker
+          ldid -SBroadcastEnt.entitlements Payload/CRTracker.app/PlugIns/Broadcast.appex/Broadcast
+          zip -qr CRTracker.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with: { name: CRTracker-ipa, path: CRTracker.ipa }
