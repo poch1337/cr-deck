@@ -1,5 +1,5 @@
 name: Build IPA
-on: workflow_dispatch
+on: [push, workflow_dispatch]
 jobs:
   build:
     runs-on: macos-15-intel
