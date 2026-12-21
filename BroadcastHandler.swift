@@ -96,7 +96,7 @@ class SampleHandler: RPBroadcastSampleHandler {
             let set = Shared.loadSettings()
             var status = ""
             var cards: [Shared.Card] = []
-            var final = false          // ответ окончательный, повторять не надо
+            var isFinal = false        // ответ окончательный, повторять не надо
             do {
                 var names = [name]
                 if !vsName.isEmpty { names.append(vsName) }
@@ -113,7 +113,7 @@ class SampleHandler: RPBroadcastSampleHandler {
                     }
                     if tag == nil {
                         status = "Игрок без клана. По нику официальный API игрока не находит, колода недоступна"
-                        final = true
+                        isFinal = true
                     }
                 }
                 if let tag {
@@ -125,7 +125,7 @@ class SampleHandler: RPBroadcastSampleHandler {
                 status = code == 403 ? "Ключ API отклонён" : code == 429 ? "Слишком много запросов, подожди" : "Ошибка сети (\(code))"
             }
             Shared.save(.init(status: status, name: name, clan: clan ?? "", cards: cards))
-            finish(key: key, ok: !cards.isEmpty || final)
+            finish(key: key, ok: !cards.isEmpty || isFinal)
         }
     }
 
