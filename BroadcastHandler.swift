@@ -2,55 +2,144 @@ import ReplayKit
 import Vision
 
 class SampleHandler: RPBroadcastSampleHandler {
+    private let lock = NSLock()
     private var lastRun = Date.distantPast
-    private var candidate = ""
-    private var confirmed = ""
+    private var lastTry = Date.distantPast
+    private var busy = false
+    private var lastKey = ""
+    private var doneKey = ""
+    private var failKey = ""
+    private var fails = 0
+    private var vsName = ""
+    private var vsTrophies = 0
+    private var vsTime = Date.distantPast
+    private var lastSeen = ""
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         Shared.save(.init(status: "Запись идёт. Начни бой в Clash Royale"))
     }
 
     override func processSampleBuffer(_ sb: CMSampleBuffer, with type: RPSampleBufferType) {
-        guard type == .video, Date().timeIntervalSince(lastRun) > 1.5,
-              let px = CMSampleBufferGetImageBuffer(sb) else { return }
+        guard type == .video, let px = CMSampleBufferGetImageBuffer(sb) else { return }
+        lock.lock()
+        let wait = doneKey.isEmpty ? 0.4 : 1.0
+        if Date().timeIntervalSince(lastRun) < wait { lock.unlock(); return }
         lastRun = Date()
+        lock.unlock()
 
+        // 1) Экран «VS»: ник и кубки соперника (слева в середине экрана) — доп. проверка
+        let vsLines = readLines(px, CGRect(x: 0.08, y: 0.59, width: 0.47, height: 0.08))
+        if let name = vsLines.first(where: { number($0) == nil && CR.fold($0).count >= 2 }),
+           let t = vsLines.compactMap({ number($0) }).first {
+            lock.lock(); vsName = name; vsTrophies = t; vsTime = Date(); lock.unlock()
+        }
+
+        // 2) Бой: ник, клан и кубки в левом верхнем углу
+        let lines = readLines(px, CGRect(x: 0.08, y: 0.85, width: 0.40, height: 0.09))
+
+        lock.lock(); let done = doneKey; lock.unlock()
+        if done.isEmpty {
+            let seen = lines.isEmpty ? "-" : lines.joined(separator: " | ")
+            if seen != lastSeen {
+                lastSeen = seen
+                Shared.save(.init(status: lines.isEmpty ? "Жду начала боя…" : "Вижу: " + seen))
+            }
+        }
+        guard let name = lines.first else { return }
+
+        var clan: String? = nil
+        var trophies: Int? = nil
+        for l in lines.dropFirst().prefix(2) {
+            if let t = number(l) { trophies = t } else if clan == nil { clan = l }
+        }
+        let key = name + "|" + (clan ?? "")
+
+        lock.lock()
+        let stable = (key == lastKey)          // одно и то же дважды подряд
+        lastKey = key
+        let tried = (failKey == key) ? fails : 0
+        let need = stable && key != doneKey && !busy && tried < 3 && Date().timeIntervalSince(lastTry) > 2.5
+        if need { busy = true; lastTry = Date() }
+        let fresh = Date().timeIntervalSince(vsTime) < 25
+        let vn = fresh ? vsName : ""
+        let vt: Int? = fresh ? vsTrophies : nil
+        lock.unlock()
+        guard need else { return }
+
+        lookup(key: key, name: name, clan: clan, trophies: vt ?? trophies, vsName: vn)
+    }
+
+    // MARK: распознавание текста (любые языки)
+    private func readLines(_ px: CVPixelBuffer, _ roi: CGRect) -> [String] {
         let req = VNRecognizeTextRequest()
         req.recognitionLevel = .accurate
         req.usesLanguageCorrection = false
-        // Левый верхний угол: ник и клан соперника (доли экрана, начало координат снизу слева)
-        req.regionOfInterest = CGRect(x: 0.09, y: 0.885, width: 0.45, height: 0.065)
+        req.automaticallyDetectsLanguage = true
+        req.regionOfInterest = roi
         try? VNImageRequestHandler(cvPixelBuffer: px, orientation: .up).perform([req])
-
-        let lines = (req.results ?? [])
+        return (req.results ?? [])
             .sorted { $0.boundingBox.midY > $1.boundingBox.midY }
             .compactMap { $0.topCandidates(1).first?.string.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        guard lines.count >= 2 else { return }
-        let key = lines[0] + "|" + lines[1]
-
-        // принимаем, только если дважды подряд прочитали одно и то же
-        if key == candidate, key != confirmed {
-            confirmed = key
-            fetch(name: lines[0], clan: lines[1])
-        }
-        candidate = key
     }
 
-    private func fetch(name: String, clan: String) {
-        Shared.save(.init(status: "Ищу колоду…", name: name, clan: clan))
+    private func number(_ s: String) -> Int? {
+        let t = s.filter { !" ,.".contains($0) }
+        guard (3...6).contains(t.count), t.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        return Int(t)
+    }
+
+    // MARK: поиск колоды
+    private func lookup(key: String, name: String, clan: String?, trophies: Int?, vsName: String) {
+        Shared.save(.init(status: "Ищу колоду: \(name)…", name: name, clan: clan ?? ""))
         Task {
             let set = Shared.loadSettings()
+            var status = ""
+            var cards: [Shared.Card] = []
+            var final = false          // ответ окончательный, повторять не надо
             do {
-                guard let tag = try await CR.findTag(name: name, clan: clan, key: set.apiKey) else {
-                    Shared.save(.init(status: "Не найден: \(name) / \(clan)", name: name, clan: clan)); return
+                var names = [name]
+                if !vsName.isEmpty { names.append(vsName) }
+                var tag: String? = nil
+                if let clan {
+                    tag = try await CR.findPlayer(names: names, clan: clan, trophies: trophies, key: set.apiKey)
+                    if tag == nil { status = "Не найден: \(name) / \(clan)" }
+                } else {
+                    // Без клана. Но первая строка могла быть кланом, а ник — из эмодзи.
+                    let d = vsName.isEmpty ? -1 : CR.nameDist(vsName, name)
+                    let certainName = d >= 0 && d <= 0.35
+                    if !certainName {
+                        tag = try await CR.findPlayer(names: [], clan: name, trophies: trophies, key: set.apiKey)
+                    }
+                    if tag == nil {
+                        status = "Игрок без клана. По нику официальный API игрока не находит, колода недоступна"
+                        final = true
+                    }
                 }
-                let cards = try await CR.deck(tag: tag, mode: set.mode, key: set.apiKey)
-                Shared.save(.init(status: cards.isEmpty ? "Колода пуста" : "", name: name, clan: clan, cards: cards))
+                if let tag {
+                    cards = try await CR.deck(tag: tag, mode: set.mode, key: set.apiKey)
+                    if cards.isEmpty { status = "Колода пуста" }
+                }
             } catch {
                 let code = (error as NSError).code
-                Shared.save(.init(status: code == 403 ? "Ключ API отклонён" : "Ошибка сети (\(code))", name: name, clan: clan))
+                status = code == 403 ? "Ключ API отклонён" : code == 429 ? "Слишком много запросов, подожди" : "Ошибка сети (\(code))"
             }
+            Shared.save(.init(status: status, name: name, clan: clan ?? "", cards: cards))
+            finish(key: key, ok: !cards.isEmpty || final)
         }
+    }
+
+    private func finish(key: String, ok: Bool) {
+        lock.lock()
+        busy = false
+        if ok {
+            doneKey = key
+        } else if failKey == key {
+            fails += 1
+        } else {
+            failKey = key
+            fails = 1
+        }
+        lock.unlock()
     }
 }
