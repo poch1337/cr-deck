@@ -5,6 +5,12 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
+      - name: Make icon
+        run: |
+          D=Assets.xcassets/AppIcon.appiconset
+          ( mkdir -p $D && sips -z 1024 1024 -s format png icon.jpg --out $D/icon.png \
+            && echo '{"info":{"author":"xcode","version":1}}' > Assets.xcassets/Contents.json \
+            && echo '{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > $D/Contents.json ) || rm -rf Assets.xcassets
       - name: Generate project
         run: |
           curl -sL -o xg.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
