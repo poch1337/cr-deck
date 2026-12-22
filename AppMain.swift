@@ -16,12 +16,13 @@ struct ContentView: View {
     @State private var checking = false
     @State private var err = ""
     @State private var captured = UIScreen.main.isCaptured
+    @State private var status = ""
     private let picker = PickerBox()
 
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                Text("Deck").font(.largeTitle.bold())
+                VStack(spacing: 2) { Text("Deck").font(.largeTitle.bold()); Text("сборка 8").font(.caption).foregroundColor(.secondary) }
                 card {
                     if keyOK {
                         HStack {
@@ -60,9 +61,14 @@ struct ContentView: View {
                         }.pickerStyle(.menu).onChange(of: mode) { _ in save() }
                     }
                 }
+                card { Text("Статус: " + status).font(.footnote).foregroundColor(.secondary) }
             }.padding()
         }
         .background(Color(.systemGroupedBackground))
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+            let st = Shared.load()
+            status = st.cards.isEmpty ? st.status : "\(st.name) · \(st.clan)"
+        }
         .background(PickerHost(box: picker).frame(width: 1, height: 1))
         .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
             captured = UIScreen.main.isCaptured
@@ -131,25 +137,39 @@ struct PiPHost: UIViewRepresentable {
 }
 
 
+final class HostView: UIView {
+    let dl = AVSampleBufferDisplayLayer()
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        dl.videoGravity = .resizeAspect
+        layer.addSublayer(dl)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func layoutSubviews() { super.layoutSubviews(); dl.frame = bounds }
+}
+
 final class PiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDelegate {
     static let shared = PiPManager()
-    let host = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 170))
-    private let layer = AVSampleBufferDisplayLayer()
+    let host = HostView(frame: CGRect(x: 0, y: 0, width: 320, height: 170))
+    private var layer: AVSampleBufferDisplayLayer { host.dl }
     private var pip: AVPictureInPictureController?
     private var timer: Timer?
     private var icons: [String: UIImage] = [:]
     private let size = CGSize(width: 640, height: 340)
 
-    override init() {
-        super.init()
-        layer.frame = host.bounds
-        layer.videoGravity = .resizeAspect
-        host.layer.addSublayer(layer)
-    }
 
     func start() {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
+        if layer.controlTimebase == nil {
+            var tb: CMTimebase?
+            CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(), timebaseOut: &tb)
+            if let tb {
+                CMTimebaseSetTime(tb, time: CMClockGetTime(CMClockGetHostTimeClock()))
+                CMTimebaseSetRate(tb, rate: 1)
+                layer.controlTimebase = tb
+            }
+        }
         if pip == nil {
             let src = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: layer, playbackDelegate: self)
             pip = AVPictureInPictureController(contentSource: src)
@@ -166,7 +186,7 @@ final class PiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDelegate
         for c in s.cards { if let u = c.icon, icons[u] == nil { loadIcon(u) } }
         if let sb = sampleBuffer(from: render(s)) {
             if layer.status == .failed { layer.flush() }
-            layer.enqueue(sb)
+            if layer.isReadyForMoreMediaData { layer.enqueue(sb) }
         }
     }
 
@@ -185,11 +205,14 @@ final class PiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDelegate
             UIRectFill(CGRect(origin: .zero, size: size))
             let white: [NSAttributedString.Key: Any] = [.font: UIFont.boldSystemFont(ofSize: 22), .foregroundColor: UIColor.white]
             if s.cards.isEmpty {
-                (s.status as NSString).draw(at: CGPoint(x: 16, y: 150), withAttributes: white); return
+                (s.status as NSString).draw(in: CGRect(x: 16, y: 100, width: 608, height: 200), withAttributes: white); return
             }
             let avg = Double(s.cards.compactMap { $0.elixir }.reduce(0, +)) / Double(max(s.cards.count, 1))
-            ("\(s.name) · \(s.clan) · ср. " + String(format: "%.1f", avg) as NSString)
-                .draw(at: CGPoint(x: 16, y: 8), withAttributes: white)
+            let mark = s.verified == true ? "✓ " : (s.verified == false ? "? " : "")
+            let para = NSMutableParagraphStyle(); para.lineBreakMode = .byTruncatingTail
+            var head = white; head[.paragraphStyle] = para
+            ("\(mark)\(s.name) · \(s.clan) · ср. " + String(format: "%.1f", avg) as NSString)
+                .draw(in: CGRect(x: 16, y: 8, width: 608, height: 30), withAttributes: head)
             for (i, c) in s.cards.prefix(8).enumerated() {
                 let r = CGRect(x: 16 + CGFloat(i % 4) * 152, y: 48 + CGFloat(i / 4) * 144, width: 136, height: 128)
                 if let u = c.icon, let img = icons[u], img.size.width > 0 { img.draw(in: r) }
@@ -210,7 +233,8 @@ final class PiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDelegate
         guard let cg = img.cgImage else { return nil }
         var pb: CVPixelBuffer?
         CVPixelBufferCreate(nil, cg.width, cg.height, kCVPixelFormatType_32BGRA,
-            [kCVPixelBufferCGImageCompatibilityKey: true, kCVPixelBufferCGBitmapContextCompatibilityKey: true] as CFDictionary, &pb)
+            [kCVPixelBufferCGImageCompatibilityKey: true, kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &pb)
         guard let pb else { return nil }
         CVPixelBufferLockBaseAddress(pb, [])
         let ctx = CGContext(data: CVPixelBufferGetBaseAddress(pb), width: cg.width, height: cg.height, bitsPerComponent: 8,
@@ -221,11 +245,13 @@ final class PiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDelegate
         var fmt: CMVideoFormatDescription?
         CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pb, formatDescriptionOut: &fmt)
         var t = CMSampleTimingInfo(duration: .invalid,
-            presentationTimeStamp: CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 1000), decodeTimeStamp: .invalid)
+            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
         var sb: CMSampleBuffer?
         CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: pb, formatDescription: fmt!, sampleTiming: &t, sampleBufferOut: &sb)
-        if let sb, let a = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true) as? [NSMutableDictionary] {
-            a.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
+        if let sb, let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true), CFArrayGetCount(arr) > 0 {
+            let d = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(d, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         }
         return sb
     }
