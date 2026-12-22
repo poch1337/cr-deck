@@ -16,6 +16,11 @@ class SampleHandler: RPBroadcastSampleHandler {
     private var lastSeen = ""
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
+        if Shared.dir == nil {
+            finishBroadcastWithError(NSError(domain: "PochDeck", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Нет доступа к общей папке (App Group). ID: \(Bundle.main.bundleIdentifier ?? "?")"]))
+            return
+        }
         Shared.save(.init(status: "Запись идёт. Начни бой в Clash Royale"))
     }
 

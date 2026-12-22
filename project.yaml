@@ -1,0 +1,49 @@
+name: CRTracker
+options:
+  bundleIdPrefix: com.crtracker
+  deploymentTarget: { iOS: "16.0" }
+settings:
+  base: { SWIFT_VERSION: "5.0" }
+targets:
+  CRTracker:
+    type: application
+    platform: iOS
+    sources:
+      - path: .
+        includes: [AppMain.swift, Common.swift]
+      - path: Assets.xcassets
+        optional: true
+    info:
+      path: AppInfo.plist
+      properties:
+        CFBundleDisplayName: Poch Deck
+        UILaunchScreen: {}
+        UIBackgroundModes: [audio]
+    entitlements:
+      path: AppEnt.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.crtracker.shared]
+    settings:
+      base: { PRODUCT_BUNDLE_IDENTIFIER: com.crtracker.app, ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon }
+    dependencies:
+      - { target: Broadcast, embed: true }
+  Broadcast:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: .
+        includes: [BroadcastHandler.swift, Common.swift]
+    info:
+      path: BroadcastInfo.plist
+      properties:
+        CFBundleDisplayName: Poch Deck
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
+          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
+    entitlements:
+      path: BroadcastEnt.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.crtracker.shared]
+    settings:
+      base: { PRODUCT_BUNDLE_IDENTIFIER: com.crtracker.app.broadcast }

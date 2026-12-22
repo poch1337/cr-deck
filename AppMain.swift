@@ -22,7 +22,17 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                VStack(spacing: 2) { Text("Deck").font(.largeTitle.bold()); Text("сборка 8").font(.caption).foregroundColor(.secondary) }
+                VStack(spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("Poch")
+                            .font(.custom("SnellRoundhand-Black", size: 58))
+                            .foregroundColor(Color(red: 1.0, green: 0.84, blue: 0.94))
+                            .shadow(color: Color(red: 1.0, green: 0.15, blue: 0.65), radius: 2)
+                            .shadow(color: Color(red: 1.0, green: 0.15, blue: 0.65), radius: 6)
+                            .shadow(color: Color(red: 1.0, green: 0.15, blue: 0.65).opacity(0.8), radius: 14)
+                        Text("Deck").font(.largeTitle.bold())
+                    }
+                    Text("сборка 9").font(.caption).foregroundColor(.secondary) }
                 card {
                     if keyOK {
                         HStack {
@@ -67,7 +77,11 @@ struct ContentView: View {
         .background(Color(.systemGroupedBackground))
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
             let st = Shared.load()
-            status = st.cards.isEmpty ? st.status : "\(st.name) · \(st.clan)"
+            if captured && st.cards.isEmpty && st.status.hasPrefix("Жду начала") {
+                status = "Запись идёт, но Poch Deck её не получает. Выбери в списке записи именно Poch Deck, а не «Фото»"
+            } else {
+                status = st.cards.isEmpty ? st.status : "\(st.name) · \(st.clan)"
+            }
         }
         .background(PickerHost(box: picker).frame(width: 1, height: 1))
         .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in

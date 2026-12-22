@@ -13,6 +13,8 @@ enum Shared {
     static var dir: URL? {
         var ids = [group]
         if let a = Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String] { ids = a + ids }
+        // AltStore дописывает ID команды в конец: group.…shared.TEAMID
+        if let team = Bundle.main.bundleIdentifier?.split(separator: ".").last { ids.append("\(group).\(team)") }
         for id in ids {
             if let u = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: id) { return u }
         }
