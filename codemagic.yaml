@@ -1,0 +1,33 @@
+workflows:
+  poch-deck:
+    name: Poch Deck IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    scripts:
+      - name: Make icon
+        script: |
+          D=Assets.xcassets/AppIcon.appiconset
+          ( mkdir -p $D && sips -z 1024 1024 -s format png icon.jpg --out $D/icon.png \
+            && echo '{"info":{"author":"xcode","version":1}}' > Assets.xcassets/Contents.json \
+            && echo '{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > $D/Contents.json ) || rm -rf Assets.xcassets
+      - name: Generate project
+        script: |
+          curl -sL -o xg.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+          unzip -q xg.zip -d xg
+          XG=$(find xg -type f -name xcodegen | head -1)
+          chmod +x "$XG"
+          "$XG"
+      - name: Build
+        script: |
+          xcodebuild -project CRTracker.xcodeproj -scheme CRTracker -configuration Release \
+            -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Package
+        script: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/CRTracker.app Payload/
+          codesign -f -s - --entitlements BroadcastEnt.entitlements Payload/CRTracker.app/PlugIns/Broadcast.appex
+          codesign -f -s - --entitlements AppEnt.entitlements Payload/CRTracker.app
+          zip -qr CRTracker.ipa Payload
+    artifacts:
+      - CRTracker.ipa
