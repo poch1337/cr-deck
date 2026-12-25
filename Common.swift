@@ -85,80 +85,194 @@ enum CR {
                      icon: evo ? (icons?["evolutionMedium"] ?? icons?["medium"]) : icons?["medium"])
     }
 
-    // MARK: Сопоставление игрока: любые языки, эмодзи, ошибки распознавания
+    // MARK: Сопоставление игрока (любые языки, эмодзи, ошибки распознавания)
 
-    /// Оставляет только буквы и цифры любых алфавитов (эмодзи и символы отбрасываются)
+    /// Буквы и цифры любых алфавитов в нижнем регистре без диакритики. Эмодзи и знаки отбрасываются.
     static func fold(_ s: String) -> String {
         let f = s.decomposedStringWithCompatibilityMapping
             .folding(options: [.diacriticInsensitive, .caseInsensitive, .widthInsensitive], locale: nil)
         var out = ""
-        out.unicodeScalars.append(contentsOf: f.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+        for u in f.unicodeScalars where CharacterSet.alphanumerics.contains(u) {
+            out.unicodeScalars.append(u)
+        }
         return out
+    }
+
+    /// Похожие символы, которые распознавание путает (кириллица/латиница, O/0, I/l/1, S/5, B/8, Z/2)
+    static let lookalike: [Character: Character] = [
+        "а": "a", "в": "b", "е": "e", "ё": "e", "к": "k", "м": "m", "н": "h", "о": "o", "р": "p",
+        "с": "c", "т": "t", "у": "y", "х": "x", "і": "i", "ѕ": "s", "ј": "j",
+        "0": "o", "1": "l", "i": "l", "ı": "l", "5": "s", "8": "b", "2": "z"
+    ]
+
+    /// «Скелет» строки: похожие символы считаются одинаковыми
+    static func skel(_ s: String) -> String {
+        var out = ""
+        for ch in fold(s) { out.append(lookalike[ch] ?? ch) }
+        return out.replacingOccurrences(of: "rn", with: "m")
     }
 
     /// 0 = одинаково, 1 = ничего общего, -1 = сравнивать нечего (одни эмодзи/символы)
     static func nameDist(_ a: String, _ b: String) -> Double {
-        let x = fold(a), y = fold(b)
+        let x = skel(a), y = skel(b)
         if x.isEmpty || y.isEmpty { return -1 }
         return Double(lev(x, y)) / Double(max(x.count, y.count))
     }
 
-    /// Ищет игрока в клане по нику (с запасом на ошибки) и по кубкам. Возвращает тег или nil.
-    static func findPlayer(names: [String], clan: String, trophies: Int?, key: String) async throws -> String? {
-        let cf = fold(clan)
-        var found: [[String: Any]] = []
-        for q in [clan, cf, String(cf.prefix(5))] where q.count >= 3 {
+    /// Лучшее (наименьшее) расстояние до любого из вариантов прочтения; -1, если сравнивать нечего
+    static func bestDist(_ a: String, _ options: [String]) -> Double {
+        var best = -1.0
+        for o in options {
+            let d = nameDist(a, o)
+            if d >= 0 && (best < 0 || d < best) { best = d }
+        }
+        return best
+    }
+
+    /// Строка с одной типичной ошибкой распознавания (O↔0, I/l↔1, S↔5, B↔8)
+    static func variants(_ s: String) -> [String] {
+        let swaps: [Character: [Character]] = [
+            "O": ["0"], "0": ["O"], "I": ["l", "1"], "l": ["I", "1"], "1": ["l", "I"],
+            "S": ["5"], "5": ["S"], "B": ["8"], "8": ["B"]
+        ]
+        let chars = Array(s)
+        var out: [String] = []
+        for i in 0..<chars.count {
+            guard let alts = swaps[chars[i]] else { continue }
+            for a in alts {
+                var c = chars
+                c[i] = a
+                out.append(String(c))
+            }
+        }
+        return Array(out.prefix(6))
+    }
+
+    /// Запросы для поиска клана по названию: куски без спецсимволов, варианты с ошибками, «s s s s»
+    static func makeQueries(_ texts: [String]) -> [String] {
+        var base: [String] = []
+        var vars: [String] = []
+        var spaced: [String] = []
+        for t in texts {
+            var segs: [String] = []
+            var cur = ""
+            for ch in t {
+                if ch.isLetter || ch.isNumber || ch == " " {
+                    cur.append(ch)
+                } else {
+                    segs.append(cur)
+                    cur = ""
+                }
+            }
+            segs.append(cur)
+            let trimmed = segs.map { $0.trimmingCharacters(in: .whitespaces) }
+            let ordered = trimmed.sorted { $0.count > $1.count }
+            for seg in ordered.prefix(2) {
+                base.append(seg)
+                if seg.count >= 5 { vars += variants(seg) }
+            }
+            let compact = t.filter { $0.isLetter || $0.isNumber }
+            if !t.contains(" ") && compact.count >= 3 && compact.count <= 8 {
+                spaced.append(compact.map { String($0) }.joined(separator: " "))
+                spaced.append(compact.prefix(3).map { String($0) }.joined(separator: " "))
+            }
+        }
+        var out: [String] = []
+        for q in base + vars + spaced {
+            let t = q.trimmingCharacters(in: .whitespaces)
+            if t.count >= 3 && !out.contains(t) { out.append(t) }
+        }
+        return Array(out.prefix(10))
+    }
+
+    /// Находит кланы, похожие на прочитанное название (может быть много кланов с одним именем)
+    static func findClans(texts: [String], key: String) async throws -> [(tag: String, d: Double)] {
+        var best: [String: Double] = [:]
+        for q in makeQueries(texts) {
+            var items: [[String: Any]] = []
             do {
-                let r = try await get("/clans?name=\(enc(q))&limit=15", key: key) as? [String: Any]
-                found = (r?["items"] as? [[String: Any]]) ?? []
+                let r = try await get("/clans?name=\(enc(q))&limit=50", key: key) as? [String: Any]
+                items = (r?["items"] as? [[String: Any]]) ?? []
             } catch {
                 let c = (error as NSError).code
                 if c == 403 || c == 429 { throw error }
-            }
-            if !found.isEmpty { break }
-        }
-        let ranked = found.compactMap { c -> (tag: String, d: Double)? in
-            guard let tag = c["tag"] as? String, let nm = c["name"] as? String else { return nil }
-            let d = nameDist(nm, clan)
-            return (tag: tag, d: d < 0 ? 0.3 : d)
-        }.filter { $0.d <= 0.45 }.sorted { $0.d < $1.d }.prefix(6)
-
-        let tags = ranked.map { $0.tag }
-        let all: [[String]] = await withTaskGroup(of: [[String]].self) { g -> [[String]] in
-            for t in tags {
-                g.addTask { () -> [[String]] in
-                    guard let r = (try? await CR.get("/clans/\(CR.enc(t))/members", key: key)) as? [String: Any],
-                          let its = r["items"] as? [[String: Any]] else { return [] }
-                    return its.compactMap { m -> [String]? in
-                        guard let tag = m["tag"] as? String, let nm = m["name"] as? String else { return nil }
-                        return [tag, nm, String(m["trophies"] as? Int ?? -1)]
-                    }
-                }
-            }
-            var out: [[String]] = []
-            for await x in g { out += x }
-            return out
-        }
-
-        let nameless = names.allSatisfy { fold($0).isEmpty }   // ник не прочитан (эмодзи и т.п.)
-        var unknownHits: [String] = []
-        var best: (tag: String, s: Double)? = nil
-        for m in all {
-            let mt = Int(m[2]) ?? -1
-            let tOK: Bool? = trophies.map { abs(mt - $0) <= 40 }
-            if nameless {
-                if tOK == true { unknownHits.append(m[0]) }
                 continue
             }
-            var d = -1.0
-            for n in names { let x = nameDist(m[1], n); if x >= 0 { d = d < 0 ? x : min(d, x) } }
-            if d < 0 { continue }
-            var sc = d
-            if tOK == false { sc += 0.3 } else if tOK == true { sc -= 0.1 }
-            if best == nil || sc < best!.s { best = (m[0], sc) }
+            for c in items {
+                guard let tag = c["tag"] as? String, let nm = c["name"] as? String else { continue }
+                var d = bestDist(nm, texts)
+                if d < 0 { d = 0.3 }
+                if best[tag] == nil || d < best[tag]! { best[tag] = d }
+            }
+            let good = best.values.filter { $0 <= 0.12 }.count
+            if good >= 1 { break }
         }
-        if nameless { return unknownHits.count == 1 ? unknownHits[0] : nil }
-        if let b = best, b.s <= 0.35 { return b.tag }
-        return nil
+        let ranked = best.filter { $0.value <= 0.5 }.sorted { $0.value < $1.value }
+        return ranked.prefix(30).map { (tag: $0.key, d: $0.value) }
+    }
+
+    /// Участники клана: [тег, ник, кубки]
+    static func members(of tag: String, key: String) async -> [[String]] {
+        guard let r = (try? await get("/clans/\(enc(tag))/members", key: key)) as? [String: Any],
+              let its = r["items"] as? [[String: Any]] else { return [] }
+        var out: [[String]] = []
+        for m in its {
+            if let t = m["tag"] as? String, let n = m["name"] as? String {
+                out.append([t, n, String(m["trophies"] as? Int ?? -1)])
+            }
+        }
+        return out
+    }
+
+    /// Чем меньше, тем лучше подходит участник; nil — сравнивать нечего
+    static func score(_ m: [String], names: [String], trophies: Int?) -> Double? {
+        let mt = Int(m[2]) ?? -1
+        let d = bestDist(m[1], names)
+        if d < 0 { return nil }
+        var s = d
+        if let t = trophies {
+            if abs(mt - t) <= 40 { s -= 0.1 } else { s += 0.3 }
+        }
+        return s
+    }
+
+    struct Found { var tag: String?; var info: String }
+
+    /// Ищет игрока: клан по названию, затем участника по нику и кубкам
+    static func findPlayer(names: [String], clans: [String], trophies: Int?, key: String) async throws -> Found {
+        let clanList = try await findClans(texts: clans, key: key)
+        if clanList.isEmpty { return Found(tag: nil, info: "такой клан не найден") }
+        let nameless = names.allSatisfy { skel($0).isEmpty }   // ник не прочитан (эмодзи и т.п.)
+        var idx = 0
+        while idx < clanList.count {
+            let batch = Array(clanList[idx..<min(idx + 8, clanList.count)])
+            idx += 8
+            let all: [[String]] = await withTaskGroup(of: [[String]].self) { g -> [[String]] in
+                for c in batch {
+                    let t = c.tag
+                    g.addTask { () -> [[String]] in await CR.members(of: t, key: key) }
+                }
+                var out: [[String]] = []
+                for await x in g { out += x }
+                return out
+            }
+            var best: (tag: String, s: Double)? = nil
+            var hits: [String] = []
+            for m in all {
+                if nameless {
+                    let mt = Int(m[2]) ?? -1
+                    if let t = trophies, abs(mt - t) <= 40 { hits.append(m[0]) }
+                    continue
+                }
+                guard let s = score(m, names: names, trophies: trophies) else { continue }
+                if best == nil || s < best!.s { best = (m[0], s) }
+            }
+            if nameless {
+                if hits.count == 1 { return Found(tag: hits[0], info: "") }
+            } else if let b = best, b.s <= 0.35 {
+                return Found(tag: b.tag, info: "")
+            }
+        }
+        return Found(tag: nil, info: "проверено кланов: \(clanList.count), игрока в них нет")
     }
 }

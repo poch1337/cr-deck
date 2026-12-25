@@ -33,14 +33,15 @@ class SampleHandler: RPBroadcastSampleHandler {
         lock.unlock()
 
         // 1) Экран «VS»: ник и кубки соперника (слева в середине экрана) — доп. проверка
-        let vsLines = readLines(px, CGRect(x: 0.08, y: 0.59, width: 0.47, height: 0.08))
+        let vsLines = readLines(px, CGRect(x: 0.08, y: 0.59, width: 0.47, height: 0.08)).map { $0[0] }
         if let name = vsLines.first(where: { number($0) == nil && CR.fold($0).count >= 2 }),
            let t = vsLines.compactMap({ number($0) }).first {
             lock.lock(); vsName = name; vsTrophies = t; vsTime = Date(); lock.unlock()
         }
 
         // 2) Бой: ник, клан и кубки в левом верхнем углу
-        let lines = readLines(px, CGRect(x: 0.08, y: 0.85, width: 0.40, height: 0.09))
+        let all = readLines(px, CGRect(x: 0.08, y: 0.85, width: 0.40, height: 0.09))
+        let lines = all.map { $0[0] }
 
         lock.lock(); let done = doneKey; lock.unlock()
         if done.isEmpty {
@@ -53,11 +54,19 @@ class SampleHandler: RPBroadcastSampleHandler {
         guard let name = lines.first else { return }
 
         var clan: String? = nil
+        var clanIdx = -1
         var trophies: Int? = nil
-        for l in lines.dropFirst().prefix(2) {
-            if let t = number(l) { trophies = t } else if clan == nil { clan = l }
+        for i in 1..<min(lines.count, 3) {
+            if let t = number(lines[i]) {
+                trophies = t
+            } else if clan == nil {
+                clan = lines[i]
+                clanIdx = i
+            }
         }
-        let key = name + "|" + (clan ?? "")
+        let nameAlts = all[0]
+        let clanAlts = clanIdx >= 0 ? all[clanIdx] : []
+        let key = CR.skel(name) + "|" + CR.skel(clan ?? "")   // не зависит от регистра и похожих символов
 
         lock.lock()
         let stable = (key == lastKey)          // одно и то же дважды подряд
@@ -71,21 +80,29 @@ class SampleHandler: RPBroadcastSampleHandler {
         lock.unlock()
         guard need else { return }
 
-        lookup(key: key, name: name, clan: clan, trophies: vt ?? trophies, vsName: vn)
+        lookup(key: key, name: name, nameAlts: nameAlts, clan: clan, clanAlts: clanAlts, trophies: vt ?? trophies, vsName: vn)
     }
 
     // MARK: распознавание текста (любые языки)
-    private func readLines(_ px: CVPixelBuffer, _ roi: CGRect) -> [String] {
+    /// Для каждой строки текста — до трёх вариантов прочтения (сверху вниз)
+    private func readLines(_ px: CVPixelBuffer, _ roi: CGRect) -> [[String]] {
         let req = VNRecognizeTextRequest()
         req.recognitionLevel = .accurate
         req.usesLanguageCorrection = false
         req.automaticallyDetectsLanguage = true
         req.regionOfInterest = roi
         try? VNImageRequestHandler(cvPixelBuffer: px, orientation: .up).perform([req])
-        return (req.results ?? [])
-            .sorted { $0.boundingBox.midY > $1.boundingBox.midY }
-            .compactMap { $0.topCandidates(1).first?.string.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+        let obs = (req.results ?? []).sorted { $0.boundingBox.midY > $1.boundingBox.midY }
+        var out: [[String]] = []
+        for o in obs {
+            var alts: [String] = []
+            for c in o.topCandidates(3) {
+                let t = c.string.trimmingCharacters(in: .whitespaces)
+                if !t.isEmpty && !alts.contains(t) { alts.append(t) }
+            }
+            if !alts.isEmpty { out.append(alts) }
+        }
+        return out
     }
 
     private func number(_ s: String) -> Int? {
@@ -95,7 +112,7 @@ class SampleHandler: RPBroadcastSampleHandler {
     }
 
     // MARK: поиск колоды
-    private func lookup(key: String, name: String, clan: String?, trophies: Int?, vsName: String) {
+    private func lookup(key: String, name: String, nameAlts: [String], clan: String?, clanAlts: [String], trophies: Int?, vsName: String) {
         Shared.save(.init(status: "Ищу колоду: \(name)…", name: name, clan: clan ?? ""))
         Task {
             let set = Shared.loadSettings()
@@ -103,18 +120,20 @@ class SampleHandler: RPBroadcastSampleHandler {
             var cards: [Shared.Card] = []
             var isFinal = false        // ответ окончательный, повторять не надо
             do {
-                var names = [name]
+                var names = nameAlts
                 if !vsName.isEmpty { names.append(vsName) }
                 var tag: String? = nil
                 if let clan {
-                    tag = try await CR.findPlayer(names: names, clan: clan, trophies: trophies, key: set.apiKey)
-                    if tag == nil { status = "Не найден: \(name) / \(clan)" }
+                    let r = try await CR.findPlayer(names: names, clans: clanAlts, trophies: trophies, key: set.apiKey)
+                    tag = r.tag
+                    if tag == nil { status = "Не найден: \(name) / \(clan) (\(r.info))" }
                 } else {
-                    // Без клана. Но первая строка могла быть кланом, а ник — из эмодзи.
+                    // Без клана. Но первая строка могла быть кланом, а ник — эмодзи.
                     let d = vsName.isEmpty ? -1 : CR.nameDist(vsName, name)
                     let certainName = d >= 0 && d <= 0.35
                     if !certainName {
-                        tag = try await CR.findPlayer(names: [], clan: name, trophies: trophies, key: set.apiKey)
+                        let r = try await CR.findPlayer(names: [], clans: nameAlts, trophies: trophies, key: set.apiKey)
+                        tag = r.tag
                     }
                     if tag == nil {
                         status = "Игрок без клана. По нику официальный API игрока не находит, колода недоступна"

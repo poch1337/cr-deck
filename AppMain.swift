@@ -32,7 +32,7 @@ struct ContentView: View {
                             .shadow(color: Color(red: 1.0, green: 0.15, blue: 0.65).opacity(0.8), radius: 14)
                         Text("Deck").font(.largeTitle.bold())
                     }
-                    Text("сборка 9").font(.caption).foregroundColor(.secondary) }
+                    Text("сборка 10").font(.caption).foregroundColor(.secondary) }
                 card {
                     if keyOK {
                         HStack {
