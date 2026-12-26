@@ -7,7 +7,9 @@ enum Shared {
 
     struct Card: Codable { var name: String; var elixir: Int?; var evo: Bool?; var icon: String? }
     struct State: Codable { var status: String; var name = ""; var clan = ""; var cards: [Card] = []; var verified: Bool? = nil }
-    struct Settings: Codable { var apiKey = ""; var mode = 0 }
+    struct Settings: Codable { var apiKey = ""; var mode = 0; var cookie: String?; var cookieTime: Double? }
+    /// Один и тот же User-Agent для окна проверки Cloudflare и для запросов из расширения
+    static let webUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
     // SideStore/AltStore могут переименовать группу, поэтому перебираем варианты
     static var dir: URL? {
@@ -148,12 +150,32 @@ enum CR {
         return Array(out.prefix(6))
     }
 
+    /// Кавычки и апострофы как в игре (“B”, ’), а не прямые
+    static func curly(_ t: String) -> String {
+        var out = ""
+        var open = true
+        for ch in t {
+            if ch == "\"" {
+                out.append(open ? "“" : "”")
+                open.toggle()
+            } else if ch == "'" {
+                out.append("’")
+            } else {
+                out.append(ch)
+            }
+        }
+        return out
+    }
+
     /// Запросы для поиска клана по названию: куски без спецсимволов, варианты с ошибками, «s s s s»
     static func makeQueries(_ texts: [String]) -> [String] {
         var base: [String] = []
         var vars: [String] = []
         var spaced: [String] = []
         for t in texts {
+            base.append(t)
+            let cu = curly(t)
+            if cu != t { base.append(cu) }
             var segs: [String] = []
             var cur = ""
             for ch in t {
@@ -182,39 +204,71 @@ enum CR {
             let t = q.trimmingCharacters(in: .whitespaces)
             if t.count >= 3 && !out.contains(t) { out.append(t) }
         }
-        return Array(out.prefix(10))
+        return Array(out.prefix(8))
     }
 
-    /// Находит кланы, похожие на прочитанное название (может быть много кланов с одним именем)
-    static func findClans(texts: [String], key: String) async throws -> [(tag: String, d: Double)] {
-        var best: [String: Double] = [:]
-        for q in makeQueries(texts) {
-            var items: [[String: Any]] = []
+    /// Запрос к API с повтором при перегрузке (429/503/504)
+    static func getRetry(_ path: String, key: String) async throws -> Any {
+        var attempt = 0
+        while true {
             do {
-                let r = try await get("/clans?name=\(enc(q))&limit=50", key: key) as? [String: Any]
-                items = (r?["items"] as? [[String: Any]]) ?? []
+                return try await get(path, key: key)
             } catch {
                 let c = (error as NSError).code
-                if c == 403 || c == 429 { throw error }
-                continue
+                if (c == 429 || c == 503 || c == 504) && attempt < 2 {
+                    attempt += 1
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    continue
+                }
+                throw error
             }
-            for c in items {
-                guard let tag = c["tag"] as? String, let nm = c["name"] as? String else { continue }
-                var d = bestDist(nm, texts)
-                if d < 0 { d = 0.3 }
-                if best[tag] == nil || d < best[tag]! { best[tag] = d }
-            }
-            let good = best.values.filter { $0 <= 0.12 }.count
-            if good >= 1 { break }
         }
+    }
+
+    /// Находит кланы, похожие на прочитанное название (все запросы идут одновременно)
+    static func findClans(texts: [String], key: String) async throws -> [(tag: String, d: Double)] {
+        let queries = makeQueries(texts)
+        let results: [(Int, [[String]])] = await withTaskGroup(of: (Int, [[String]]).self) { g -> [(Int, [[String]])] in
+            for q in queries {
+                g.addTask { () -> (Int, [[String]]) in
+                    do {
+                        let r = try await CR.getRetry("/clans?name=\(CR.enc(q))&limit=50", key: key)
+                        var out: [[String]] = []
+                        if let dict = r as? [String: Any], let items = dict["items"] as? [[String: Any]] {
+                            for c in items {
+                                if let t = c["tag"] as? String, let n = c["name"] as? String { out.append([t, n]) }
+                            }
+                        }
+                        return (200, out)
+                    } catch {
+                        return ((error as NSError).code, [])
+                    }
+                }
+            }
+            var all: [(Int, [[String]])] = []
+            for await x in g { all.append(x) }
+            return all
+        }
+        if results.contains(where: { $0.0 == 403 }) { throw NSError(domain: "CR", code: 403) }
+        var best: [String: Double] = [:]
+        var limited = false
+        for r in results {
+            if r.0 == 429 { limited = true }
+            for c in r.1 {
+                var d = bestDist(c[1], texts)
+                if d < 0 { d = 0.3 }
+                if best[c[0]] == nil || d < best[c[0]]! { best[c[0]] = d }
+            }
+        }
+        if best.isEmpty && limited { throw NSError(domain: "CR", code: 429) }
         let ranked = best.filter { $0.value <= 0.5 }.sorted { $0.value < $1.value }
         return ranked.prefix(30).map { (tag: $0.key, d: $0.value) }
     }
 
-    /// Участники клана: [тег, ник, кубки]
-    static func members(of tag: String, key: String) async -> [[String]] {
-        guard let r = (try? await get("/clans/\(enc(tag))/members", key: key)) as? [String: Any],
-              let its = r["items"] as? [[String: Any]] else { return [] }
+    /// Участники клана: [тег, ник, кубки]; nil — не удалось получить
+    static func members(of tag: String, key: String) async -> [[String]]? {
+        guard let r = (try? await getRetry("/clans/\(enc(tag))/members", key: key)) as? [String: Any],
+              let its = r["items"] as? [[String: Any]] else { return nil }
         var out: [[String]] = []
         for m in its {
             if let t = m["tag"] as? String, let n = m["name"] as? String {
@@ -238,23 +292,29 @@ enum CR {
 
     struct Found { var tag: String?; var info: String }
 
-    /// Ищет игрока: клан по названию, затем участника по нику и кубкам
+    /// Официальный API: клан по названию, затем участник по нику и кубкам
     static func findPlayer(names: [String], clans: [String], trophies: Int?, key: String) async throws -> Found {
-        let clanList = try await findClans(texts: clans, key: key)
-        if clanList.isEmpty { return Found(tag: nil, info: "такой клан не найден") }
+        let found = try await findClans(texts: clans, key: key)
+        let clanList = Array(found.filter { $0.d <= 0.4 }.prefix(16))
+        if clanList.isEmpty { return Found(tag: nil, info: "клан по названию не найден") }
         let nameless = names.allSatisfy { skel($0).isEmpty }   // ник не прочитан (эмодзи и т.п.)
         var idx = 0
+        var failed = 0
         while idx < clanList.count {
-            let batch = Array(clanList[idx..<min(idx + 8, clanList.count)])
-            idx += 8
-            let all: [[String]] = await withTaskGroup(of: [[String]].self) { g -> [[String]] in
+            let batch = Array(clanList[idx..<min(idx + 4, clanList.count)])
+            idx += 4
+            let results: [[[String]]?] = await withTaskGroup(of: [[String]]?.self) { g -> [[[String]]?] in
                 for c in batch {
                     let t = c.tag
-                    g.addTask { () -> [[String]] in await CR.members(of: t, key: key) }
+                    g.addTask { () -> [[String]]? in await CR.members(of: t, key: key) }
                 }
-                var out: [[String]] = []
-                for await x in g { out += x }
+                var out: [[[String]]?] = []
+                for await x in g { out.append(x) }
                 return out
+            }
+            var all: [[String]] = []
+            for r in results {
+                if let r { all += r } else { failed += 1 }
             }
             var best: (tag: String, s: Double)? = nil
             var hits: [String] = []
@@ -273,6 +333,148 @@ enum CR {
                 return Found(tag: b.tag, info: "")
             }
         }
-        return Found(tag: nil, info: "проверено кланов: \(clanList.count), игрока в них нет")
+        var info = "кланов проверено: \(clanList.count), игрока в них нет"
+        if failed > 0 { info += ", ошибок сети: \(failed)" }
+        return Found(tag: nil, info: info)
+    }
+
+    // MARK: Поиск через сайт RoyaleAPI (в том числе игроков без клана)
+
+    static func cleanQuery(_ s: String) -> String {
+        var chars = Array(s)
+        while let f = chars.first, !(f.isLetter || f.isNumber) { chars.removeFirst() }
+        while let l = chars.last, !(l.isLetter || l.isNumber) { chars.removeLast() }
+        return String(chars)
+    }
+
+    struct Ranked { var hit: WebHit; var s: Double }
+
+    /// Подходящие результаты поиска, лучшие первыми
+    static func rankHits(_ hits: [WebHit], names: [String], clans: [String]) -> [WebHit] {
+        var list: [Ranked] = []
+        for h in hits {
+            let d = bestDist(h.name, names)
+            if d < 0 || d > 0.35 { continue }
+            var s = d
+            if clans.isEmpty {
+                s += h.clan.isEmpty ? -0.2 : 0.2
+            } else {
+                let cd = bestDist(h.clan, clans)
+                s += cd >= 0 ? 0.5 * cd : 0.3
+            }
+            list.append(Ranked(hit: h, s: s))
+        }
+        list.sort { $0.s < $1.s }
+        return list.prefix(6).map { $0.hit }
+    }
+
+    /// Сверяет найденного на сайте игрока с официальным API (ник и кубки)
+    static func verify(_ tag: String, names: [String], trophies: Int?, key: String) async -> Bool {
+        guard let p = (try? await getRetry("/players/\(enc("#" + tag))", key: key)) as? [String: Any] else { return false }
+        let nm = p["name"] as? String ?? ""
+        let d = bestDist(nm, names)
+        if d < 0 || d > 0.35 { return false }
+        if let t = trophies, let pt = p["trophies"] as? Int, abs(pt - t) > 100 { return false }
+        return true
+    }
+
+    static func findViaWeb(names: [String], clans: [String], trophies: Int?, cookie: String, key: String) async -> Found {
+        var queries: [String] = []
+        for n in names {
+            let t = cleanQuery(n)
+            if t.count >= 2 && !queries.contains(t) { queries.append(t) }
+        }
+        if queries.isEmpty { return Found(tag: nil, info: "сайт: нечего искать") }
+        var info = "сайт: совпадений нет"
+        for q in queries.prefix(3) {
+            var html = ""
+            do {
+                html = try await Web.get("/player/" + enc(q), cookie: cookie)
+            } catch {
+                let c = (error as NSError).code
+                return Found(tag: nil, info: c == 403 ? "Cloudflare: пройди проверку в приложении заново" : "сайт недоступен (\(c))")
+            }
+            let hits = Web.parse(html)
+            if hits.isEmpty { info = "сайт: в ответе нет игроков"; continue }
+            for h in rankHits(hits, names: names, clans: clans) {
+                if await verify(h.tag, names: names, trophies: trophies, key: key) {
+                    return Found(tag: "#" + h.tag, info: "")
+                }
+            }
+        }
+        return Found(tag: nil, info: info)
+    }
+}
+
+struct WebHit { var tag: String; var name: String; var clan: String }
+
+enum Web {
+    static func get(_ path: String, cookie: String) async throws -> String {
+        guard let url = URL(string: "https://royaleapi.com" + path) else { throw NSError(domain: "Web", code: 0) }
+        var r = URLRequest(url: url)
+        r.httpShouldHandleCookies = false
+        r.timeoutInterval = 12
+        r.setValue(Shared.webUA, forHTTPHeaderField: "User-Agent")
+        r.setValue(cookie, forHTTPHeaderField: "Cookie")
+        r.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        r.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        let (d, resp) = try await URLSession.shared.data(for: r)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let html = String(decoding: d, as: UTF8.self)
+        if code == 403 || code == 503 || html.contains("Just a moment") { throw NSError(domain: "CF", code: 403) }
+        guard code == 200 else { throw NSError(domain: "Web", code: code) }
+        return html
+    }
+
+    /// Работает ли сейчас доступ к сайту с сохранённой проверкой
+    static func alive() async -> Bool {
+        let ck = Shared.loadSettings().cookie ?? ""
+        guard let html = try? await get("/player/Test", cookie: ck) else { return false }
+        return !parse(html).isEmpty
+    }
+
+    /// Убирает теги и расшифровывает &quot; &#x1F480; и т.п.
+    static func strip(_ s: String) -> String {
+        var t = s.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        let named = ["&quot;": "\"", "&#39;": "'", "&apos;": "'", "&lt;": "<", "&gt;": ">", "&nbsp;": " ", "&amp;": "&"]
+        for (k, v) in named { t = t.replacingOccurrences(of: k, with: v) }
+        if let re = try? NSRegularExpression(pattern: "&#(x?)([0-9A-Fa-f]+);") {
+            let ns = t as NSString
+            var out = ""
+            var last = 0
+            for m in re.matches(in: t, range: NSRange(location: 0, length: ns.length)) {
+                out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+                let isHex = ns.substring(with: m.range(at: 1)) == "x"
+                let num = ns.substring(with: m.range(at: 2))
+                if let v = UInt32(num, radix: isHex ? 16 : 10), let u = Unicode.Scalar(v) { out.unicodeScalars.append(u) }
+                last = m.range.location + m.range.length
+            }
+            out += ns.substring(from: last)
+            t = out
+        }
+        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Разбирает страницу результатов: игроки (/player/ТЕГ) и их кланы (/clan/ТЕГ) по порядку на странице
+    static func parse(_ html: String) -> [WebHit] {
+        let pat = "href=\"/(player|clan)/([0-9A-Z]{3,12})[^\"]*\"[^>]*>([\\s\\S]*?)</a>"
+        guard let re = try? NSRegularExpression(pattern: pat) else { return [] }
+        let ns = html as NSString
+        var hits: [WebHit] = []
+        for m in re.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
+            let kind = ns.substring(with: m.range(at: 1))
+            let tag = ns.substring(with: m.range(at: 2))
+            var text = strip(ns.substring(with: m.range(at: 3)))
+            text = text.replacingOccurrences(of: "\\s*#[0-9A-Z]{3,12}\\s*$", with: "", options: .regularExpression)
+            if text.isEmpty || text.hasPrefix("#") { continue }
+            if kind == "player" {
+                if !hits.contains(where: { $0.tag == tag }) {
+                    hits.append(WebHit(tag: tag, name: text, clan: ""))
+                }
+            } else if let i = hits.indices.last, hits[i].clan.isEmpty {
+                hits[i].clan = text
+            }
+        }
+        return hits
     }
 }

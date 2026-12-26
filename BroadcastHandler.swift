@@ -40,7 +40,8 @@ class SampleHandler: RPBroadcastSampleHandler {
         }
 
         // 2) Бой: ник, клан и кубки в левом верхнем углу
-        let all = readLines(px, CGRect(x: 0.08, y: 0.85, width: 0.40, height: 0.09))
+        let roi = CGRect(x: 0.05, y: 0.85, width: 0.43, height: 0.09)   // начало левее: не режем первую букву
+        let all = readLines(px, roi)
         let lines = all.map { $0[0] }
 
         lock.lock(); let done = doneKey; lock.unlock()
@@ -64,8 +65,9 @@ class SampleHandler: RPBroadcastSampleHandler {
                 clanIdx = i
             }
         }
-        let nameAlts = all[0]
-        let clanAlts = clanIdx >= 0 ? all[clanIdx] : []
+        if let c = clan, isNoClan(c) { clan = nil; clanIdx = -1 }
+        var nameAlts = all[0]
+        var clanAlts = clanIdx >= 0 ? all[clanIdx] : []
         let key = CR.skel(name) + "|" + CR.skel(clan ?? "")   // не зависит от регистра и похожих символов
 
         lock.lock()
@@ -80,16 +82,29 @@ class SampleHandler: RPBroadcastSampleHandler {
         lock.unlock()
         guard need else { return }
 
+        // Второй проход только латиницей: у декоративных шрифтов так бывает точнее
+        let lat = readLines(px, roi, languages: ["en-US"])
+        if lat.count == all.count {
+            for a in lat[0] where !nameAlts.contains(a) { nameAlts.append(a) }
+            if clanIdx >= 0 {
+                for a in lat[clanIdx] where !clanAlts.contains(a) { clanAlts.append(a) }
+            }
+        }
+
         lookup(key: key, name: name, nameAlts: nameAlts, clan: clan, clanAlts: clanAlts, trophies: vt ?? trophies, vsName: vn)
     }
 
     // MARK: распознавание текста (любые языки)
     /// Для каждой строки текста — до трёх вариантов прочтения (сверху вниз)
-    private func readLines(_ px: CVPixelBuffer, _ roi: CGRect) -> [[String]] {
+    private func readLines(_ px: CVPixelBuffer, _ roi: CGRect, languages: [String]? = nil) -> [[String]] {
         let req = VNRecognizeTextRequest()
         req.recognitionLevel = .accurate
         req.usesLanguageCorrection = false
-        req.automaticallyDetectsLanguage = true
+        if let l = languages {
+            req.recognitionLanguages = l
+        } else {
+            req.automaticallyDetectsLanguage = true
+        }
         req.regionOfInterest = roi
         try? VNImageRequestHandler(cvPixelBuffer: px, orientation: .up).perform([req])
         let obs = (req.results ?? []).sorted { $0.boundingBox.midY > $1.boundingBox.midY }
@@ -105,10 +120,18 @@ class SampleHandler: RPBroadcastSampleHandler {
         return out
     }
 
+    /// Кубки: строка только из 3–6 цифр (без точек и запятых: «3.5?» — это название клана)
     private func number(_ s: String) -> Int? {
-        let t = s.filter { !" ,.".contains($0) }
+        let t = s.filter { $0 != " " }
         guard (3...6).contains(t.count), t.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
         return Int(t)
+    }
+
+    /// Надпись «нет клана» на разных языках
+    private func isNoClan(_ s: String) -> Bool {
+        let f = CR.fold(s)
+        let list = ["noclan", "безклана", "нетклана", "sinclan", "semcla", "senzaclan", "keinclan", "pasdeclan", "klanyok", "klansiz"]
+        return list.contains(f)
     }
 
     // MARK: поиск колоды
@@ -123,21 +146,37 @@ class SampleHandler: RPBroadcastSampleHandler {
                 var names = nameAlts
                 if !vsName.isEmpty { names.append(vsName) }
                 var tag: String? = nil
-                if let clan {
+                var info: [String] = []
+
+                // 1) Сайт RoyaleAPI: быстро и работает даже для игроков без клана
+                if let ck = set.cookie {
+                    let w = await CR.findViaWeb(names: names, clans: clanAlts, trophies: trophies, cookie: ck, key: set.apiKey)
+                    tag = w.tag
+                    if tag == nil { info.append(w.info) }
+                }
+                // 2) Официальный API: клан по названию, потом игрок в клане
+                if tag == nil, clan != nil {
                     let r = try await CR.findPlayer(names: names, clans: clanAlts, trophies: trophies, key: set.apiKey)
                     tag = r.tag
-                    if tag == nil { status = "Не найден: \(name) / \(clan) (\(r.info))" }
-                } else {
-                    // Без клана. Но первая строка могла быть кланом, а ник — эмодзи.
+                    if tag == nil { info.append(r.info) }
+                }
+                // 3) Клана нет, но первая строка могла быть названием клана (ник из эмодзи)
+                if tag == nil, clan == nil {
                     let d = vsName.isEmpty ? -1 : CR.nameDist(vsName, name)
-                    let certainName = d >= 0 && d <= 0.35
-                    if !certainName {
+                    if !(d >= 0 && d <= 0.35) {
                         let r = try await CR.findPlayer(names: [], clans: nameAlts, trophies: trophies, key: set.apiKey)
                         tag = r.tag
                     }
-                    if tag == nil {
-                        status = "Игрок без клана. По нику официальный API игрока не находит, колода недоступна"
+                }
+                if tag == nil {
+                    let why = info.joined(separator: "; ")
+                    if let clan {
+                        status = "Не найден: \(name) / \(clan) (\(why))"
+                    } else if set.cookie == nil {
+                        status = "Игрок без клана. Пройди проверку Cloudflare в приложении, чтобы искать таких"
                         isFinal = true
+                    } else {
+                        status = "Игрок без клана не найден (\(why))"
                     }
                 }
                 if let tag {

@@ -2,6 +2,7 @@ import SwiftUI
 import ReplayKit
 import UIKit
 import AVKit
+import WebKit
 
 
 @main
@@ -17,6 +18,8 @@ struct ContentView: View {
     @State private var err = ""
     @State private var captured = UIScreen.main.isCaptured
     @State private var status = ""
+    @State private var cfOK = false
+    @State private var showWeb = false
     private let picker = PickerBox()
 
     var body: some View {
@@ -32,7 +35,7 @@ struct ContentView: View {
                             .shadow(color: Color(red: 1.0, green: 0.15, blue: 0.65).opacity(0.8), radius: 14)
                         Text("Deck").font(.largeTitle.bold())
                     }
-                    Text("сборка 10").font(.caption).foregroundColor(.secondary) }
+                    Text("сборка 12").font(.caption).foregroundColor(.secondary) }
                 card {
                     if keyOK {
                         HStack {
@@ -49,6 +52,19 @@ struct ContentView: View {
                             Button(checking ? "Проверяю…" : "Проверить ключ") { check() }
                                 .buttonStyle(.borderedProminent).disabled(key.isEmpty || checking)
                         }
+                    }
+                }
+                card {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Поиск через сайт RoyaleAPI").font(.headline)
+                            Spacer()
+                            if cfOK { Image(systemName: "checkmark.circle.fill").foregroundColor(.green).font(.title) }
+                        }
+                        Text(cfOK ? "Проверка Cloudflare пройдена: ищем и игроков без клана."
+                                  : "Нужна для игроков без клана и точного поиска. Открой проверку, дождись сайта и нажми «Готово».")
+                            .font(.footnote).foregroundColor(.secondary)
+                        Button(cfOK ? "Пройти заново" : "Открыть проверку") { showWeb = true }.buttonStyle(.bordered)
                     }
                 }
                 card {
@@ -87,10 +103,27 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
             captured = UIScreen.main.isCaptured
         }
-        .onAppear { if !key.isEmpty { check() } }
+        .sheet(isPresented: $showWeb) { WebCheck { ok in cfOK = ok; showWeb = false } }
+        .onAppear {
+            if !key.isEmpty { check() }
+            Task {
+                let ok = await Web.alive()
+                if !ok {
+                    var st = Shared.loadSettings()
+                    st.cookie = nil
+                    Shared.saveSettings(st)
+                }
+                await MainActor.run { cfOK = ok }
+            }
+        }
     }
 
-    func save() { Shared.saveSettings(.init(apiKey: key, mode: mode)) }
+    func save() {
+        var st = Shared.loadSettings()
+        st.apiKey = key
+        st.mode = mode
+        Shared.saveSettings(st)
+    }
 
     func check() {
         checking = true; err = ""; save()
@@ -278,4 +311,53 @@ final class PiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDelegate
     func pictureInPictureControllerIsPlaybackPaused(_ c: AVPictureInPictureController) -> Bool { false }
     func pictureInPictureController(_ c: AVPictureInPictureController, didTransitionToRenderSize s: CMVideoDimensions) {}
     func pictureInPictureController(_ c: AVPictureInPictureController, skipByInterval i: CMTime, completion h: @escaping () -> Void) { h() }
+}
+
+
+// MARK: проверка Cloudflare на сайте RoyaleAPI
+struct CFWebView: UIViewRepresentable {
+    func makeUIView(context: Context) -> WKWebView {
+        let w = WKWebView(frame: .zero)
+        w.customUserAgent = Shared.webUA
+        if let u = URL(string: "https://royaleapi.com/player/Test") { w.load(URLRequest(url: u)) }
+        return w
+    }
+    func updateUIView(_ v: WKWebView, context: Context) {}
+}
+
+struct WebCheck: View {
+    let onDone: (Bool) -> Void
+    @State private var busy = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Дождись страницы RoyaleAPI с результатами, затем нажми «Готово»").font(.footnote)
+                Spacer()
+                Button(busy ? "…" : "Готово") { finish() }.buttonStyle(.borderedProminent).disabled(busy)
+            }.padding()
+            CFWebView()
+        }
+    }
+
+    func finish() {
+        busy = true
+        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+            let rc = cookies.filter { $0.domain.contains("royaleapi.com") }
+            let header = rc.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            var st = Shared.loadSettings()
+            st.cookie = header
+            st.cookieTime = Date().timeIntervalSince1970
+            Shared.saveSettings(st)
+            Task {
+                let ok = await Web.alive()
+                if !ok {
+                    var s2 = Shared.loadSettings()
+                    s2.cookie = nil
+                    Shared.saveSettings(s2)
+                }
+                await MainActor.run { busy = false; onDone(ok) }
+            }
+        }
+    }
 }
