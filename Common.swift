@@ -5,7 +5,7 @@ enum Shared {
     static let group = "group.com.crtracker.shared"
     static let modes = ["Кубки", "Рейтинговые бои", "Испытания"]
 
-    struct Card: Codable { var name: String; var elixir: Int?; var evo: Bool?; var icon: String? }
+    struct Card: Codable { var name: String; var elixir: Int?; var evo: Bool?; var icon: String?; var hero: Bool? = nil; var alt: [String]? = nil }
     struct State: Codable { var status: String; var name = ""; var clan = ""; var cards: [Card] = []; var verified: Bool? = nil }
     struct Settings: Codable { var apiKey = ""; var mode = 0; var cookie: String?; var cookieTime: Double? }
     /// Один и тот же User-Agent для окна проверки Cloudflare и для запросов из расширения
@@ -75,16 +75,64 @@ enum CR {
         }
         let pick = log.first(where: { types[mode].contains($0["type"] as? String ?? "") && cards($0)?.count == 8 })
             ?? log.first(where: { cards($0)?.count == 8 })
-        if let p = pick, let c = cards(p) { return c.map(card) }
+        if let p = pick, let c = cards(p) { return c.enumerated().map { card($0.element, slot: $0.offset) } }
         let pl = try await get("/players/\(enc(tag))", key: key) as? [String: Any]
-        return ((pl?["currentDeck"] as? [[String: Any]]) ?? []).map(card)
+        return ((pl?["currentDeck"] as? [[String: Any]]) ?? []).enumerated().map { card($0.element, slot: $0.offset) }
     }
 
-    static func card(_ c: [String: Any]) -> Shared.Card {
-        let evo = (c["evolutionLevel"] as? Int ?? 0) > 0
-        let icons = c["iconUrls"] as? [String: String]
-        return .init(name: c["name"] as? String ?? "?", elixir: c["elixirCost"] as? Int, evo: evo,
-                     icon: evo ? (icons?["evolutionMedium"] ?? icons?["medium"]) : icons?["medium"])
+    /// Запасная картинка с CDN RoyaleAPI (на случай, если родная не загрузилась)
+    static func cdnURL(_ name: String, form: Int) -> String {
+        var slug = name.lowercased()
+        slug = slug.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: "'", with: "")
+        slug = slug.replacingOccurrences(of: " ", with: "-")
+        let suffix = form == 1 ? "-ev1" : (form == 2 ? "-hero" : "")
+        return "https://cdn.royaleapi.com/static/img/cards-150/" + slug + suffix + ".png"
+    }
+
+    /// Карта из ответа API. evolutionLevel — битовая маска: 1 = эволюция, 2 = герой, 3 = обе формы открыты.
+    static func card(_ c: [String: Any], slot: Int = -1) -> Shared.Card {
+        let lvl = c["evolutionLevel"] as? Int ?? 0
+        var form = 0                                   // 0 обычная, 1 эволюция, 2 герой
+        if lvl == 1 {
+            form = 1
+        } else if lvl == 2 {
+            form = 2
+        } else if lvl >= 3 {
+            form = (slot == 1) ? 2 : 1                 // обе формы открыты: второй слот — герой, остальные — эволюция
+        }
+        var urls: [String: String] = [:]
+        if let raw = c["iconUrls"] as? [String: Any] {
+            for (k, v) in raw {
+                if let u = v as? String { urls[k] = u }
+            }
+        }
+        let name = c["name"] as? String ?? "?"
+        var list: [String] = []
+        func add(_ u: String?) {
+            if let u, !u.isEmpty, !list.contains(u) { list.append(u) }
+        }
+        if form == 2 {
+            add(urls["heroMedium"])
+            add(urls["medium"])
+        } else if form == 1 {
+            add(urls["evolutionMedium"])
+            add(urls["medium"])
+        } else {
+            add(urls["medium"])
+        }
+        add(cdnURL(name, form: form))
+        return Shared.Card(name: name, elixir: c["elixirCost"] as? Int, evo: form == 1,
+                           icon: list.first, hero: form == 2, alt: Array(list.dropFirst()))
+    }
+
+    /// Лучшее расстояние между двумя наборами вариантов прочтения; -1, если сравнивать нечего
+    static func bestDist2(_ a: [String], _ b: [String]) -> Double {
+        var best = -1.0
+        for x in a {
+            let d = bestDist(x, b)
+            if d >= 0 && (best < 0 || d < best) { best = d }
+        }
+        return best
     }
 
     // MARK: Сопоставление игрока (любые языки, эмодзи, ошибки распознавания)

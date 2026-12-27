@@ -14,6 +14,9 @@ class SampleHandler: RPBroadcastSampleHandler {
     private var vsTrophies = 0
     private var vsTime = Date.distantPast
     private var lastSeen = ""
+    private var doneNames: [String] = []
+    private var doneClans: [String] = []
+    private var diffCount = 0
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         if Shared.dir == nil {
@@ -71,11 +74,30 @@ class SampleHandler: RPBroadcastSampleHandler {
         let key = CR.skel(name) + "|" + CR.skel(clan ?? "")   // не зависит от регистра и похожих символов
 
         lock.lock()
+        // Тот же соперник, если ник (или клан) похож на уже найденного: мелкие сбои чтения колоду не сбрасывают
+        var sameOpp = false
+        if !doneKey.isEmpty {
+            if key == doneKey {
+                sameOpp = true
+            } else {
+                let dn = CR.bestDist2(nameAlts, doneNames)
+                let dc = clanIdx >= 0 ? CR.bestDist2(clanAlts, doneClans) : -1.0
+                if dn >= 0 {
+                    sameOpp = dn <= 0.5 || (dc >= 0 && dc <= 0.2 && dn <= 0.75)
+                } else if dc >= 0 {
+                    sameOpp = dc <= 0.3
+                } else {
+                    sameOpp = true
+                }
+            }
+            if sameOpp { diffCount = 0 } else { diffCount += 1 }
+        }
         let stable = (key == lastKey)          // одно и то же дважды подряд
         lastKey = key
         let tried = (failKey == key) ? fails : 0
-        let need = stable && key != doneKey && !busy && tried < 3 && Date().timeIntervalSince(lastTry) > 2.5
-        if need { busy = true; lastTry = Date() }
+        let newOpp = doneKey.isEmpty || (!sameOpp && diffCount >= 3)   // новый бой: другой соперник несколько чтений подряд
+        let need = stable && newOpp && key != doneKey && !busy && tried < 3 && Date().timeIntervalSince(lastTry) > 2.5
+        if need { busy = true; lastTry = Date(); doneKey = ""; diffCount = 0 }
         let fresh = Date().timeIntervalSince(vsTime) < 25
         let vn = fresh ? vsName : ""
         let vt: Int? = fresh ? vsTrophies : nil
@@ -188,15 +210,18 @@ class SampleHandler: RPBroadcastSampleHandler {
                 status = code == 403 ? "Ключ API отклонён" : code == 429 ? "Слишком много запросов, подожди" : "Ошибка сети (\(code))"
             }
             Shared.save(.init(status: status, name: name, clan: clan ?? "", cards: cards))
-            finish(key: key, ok: !cards.isEmpty || isFinal)
+            finish(key: key, ok: !cards.isEmpty || isFinal, names: nameAlts + (vsName.isEmpty ? [] : [vsName]), clans: clanAlts)
         }
     }
 
-    private func finish(key: String, ok: Bool) {
+    private func finish(key: String, ok: Bool, names: [String], clans: [String]) {
         lock.lock()
         busy = false
         if ok {
             doneKey = key
+            doneNames = names
+            doneClans = clans
+            diffCount = 0
         } else if failKey == key {
             fails += 1
         } else {

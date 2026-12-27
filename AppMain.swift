@@ -35,7 +35,7 @@ struct ContentView: View {
                             .shadow(color: Color(red: 1.0, green: 0.15, blue: 0.65).opacity(0.8), radius: 14)
                         Text("Deck").font(.largeTitle.bold())
                     }
-                    Text("сборка 12").font(.caption).foregroundColor(.secondary) }
+                    Text("сборка 13").font(.caption).foregroundColor(.secondary) }
                 card {
                     if keyOK {
                         HStack {
@@ -230,18 +230,67 @@ final class PiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDelegate
 
     private func tick() {
         let s = Shared.load()
-        for c in s.cards { if let u = c.icon, icons[u] == nil { loadIcon(u) } }
+        for c in s.cards { ensureIcon(c) }
         if let sb = sampleBuffer(from: render(s)) {
             if layer.status == .failed { layer.flush() }
             if layer.isReadyForMoreMediaData { layer.enqueue(sb) }
         }
     }
 
-    private func loadIcon(_ u: String) {
-        icons[u] = UIImage()  // пометка «загружается»
-        guard let url = URL(string: u) else { return }
-        URLSession.shared.dataTask(with: url) { d, _, _ in
-            if let d, let i = UIImage(data: d) { DispatchQueue.main.async { self.icons[u] = i } }
+    // MARK: картинки карт: несколько адресов, повторы и кэш на диске
+    private var loading: Set<String> = []
+    private var retryAt: [String: Date] = [:]
+
+    private func iconKey(_ c: Shared.Card) -> String {
+        c.icon ?? ("name:" + c.name + (c.hero == true ? "-hero" : (c.evo == true ? "-evo" : "")))
+    }
+
+    private func cacheURL(_ k: String) -> URL? {
+        guard let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        var h: UInt64 = 1469598103934665603
+        for b in k.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
+        return dir.appendingPathComponent("card_" + String(h, radix: 16) + ".png")
+    }
+
+    private func ensureIcon(_ c: Shared.Card) {
+        let k = iconKey(c)
+        if icons[k] != nil || loading.contains(k) { return }
+        if let t = retryAt[k], t > Date() { return }
+        if let u = cacheURL(k), let d = try? Data(contentsOf: u), let img = UIImage(data: d) {
+            icons[k] = img
+            return
+        }
+        loading.insert(k)
+        var urls: [String] = []
+        if let p = c.icon { urls.append(p) }
+        urls += c.alt ?? []
+        fetchIcon(urls, 0) { [weak self] img in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.loading.remove(k)
+                if let img {
+                    self.icons[k] = img
+                    if let u = self.cacheURL(k), let d = img.pngData() { try? d.write(to: u) }
+                } else {
+                    self.retryAt[k] = Date().addingTimeInterval(4)
+                }
+            }
+        }
+    }
+
+    private func fetchIcon(_ urls: [String], _ i: Int, _ done: @escaping (UIImage?) -> Void) {
+        guard i < urls.count, let url = URL(string: urls[i]) else { done(nil); return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        URLSession.shared.dataTask(with: req) { [weak self] d, resp, _ in
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
+            if ok, let d, let img = UIImage(data: d) {
+                done(img)
+            } else if let s = self {
+                s.fetchIcon(urls, i + 1, done)
+            } else {
+                done(nil)
+            }
         }.resume()
     }
 
@@ -262,7 +311,7 @@ final class PiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDelegate
                 .draw(in: CGRect(x: 16, y: 8, width: 608, height: 30), withAttributes: head)
             for (i, c) in s.cards.prefix(8).enumerated() {
                 let r = CGRect(x: 16 + CGFloat(i % 4) * 152, y: 48 + CGFloat(i / 4) * 144, width: 136, height: 128)
-                if let u = c.icon, let img = icons[u], img.size.width > 0 { img.draw(in: r) }
+                if let img = icons[iconKey(c)], img.size.width > 0 { img.draw(in: r) }
                 else {
                     UIColor(white: 0.2, alpha: 1).setFill(); UIRectFill(r)
                     (c.name as NSString).draw(at: CGPoint(x: r.minX + 6, y: r.midY - 8),
