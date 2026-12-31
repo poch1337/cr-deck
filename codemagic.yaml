@@ -21,6 +21,7 @@ workflows:
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/CRTracker.app Payload/
           APP=Payload/CRTracker.app
+          [ -f intro.mov ] && cp intro.mov $APP/intro.mov || true
           if [ -f icon.jpg ]; then
             sips -z 120 120 -s format png icon.jpg --out $APP/AppIcon60x60@2x.png
             sips -z 180 180 -s format png icon.jpg --out $APP/AppIcon60x60@3x.png

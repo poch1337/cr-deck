@@ -7,8 +7,318 @@ import WebKit
 
 @main
 struct CRTrackerApp: App {
-    var body: some Scene { WindowGroup { ContentView() } }
+    var body: some Scene { WindowGroup { RootView() } }
 }
+
+// MARK: - Заставка при запуске
+
+/// Заставка показывается один раз за запуск приложения, а не при каждом переключении экранов
+enum IntroState { static var played = false }
+
+struct RootView: View {
+    @State private var showIntro: Bool = !IntroState.played && IntroModel.videoURL() != nil
+
+    var body: some View {
+        ZStack {
+            ContentView()
+            if showIntro {
+                IntroView {
+                    IntroState.played = true
+                    withAnimation(.easeInOut(duration: 0.6)) { showIntro = false }
+                }
+                .transition(.opacity)
+                .zIndex(1)
+            }
+        }
+    }
+}
+
+final class IntroModel: ObservableObject {
+    let player: AVPlayer?
+    private var done = false
+    private var finishCb: (() -> Void)?
+    private var obs: NSObjectProtocol?
+
+    static func videoURL() -> URL? {
+        Bundle.main.url(forResource: "intro", withExtension: "mov")
+            ?? Bundle.main.url(forResource: "intro", withExtension: "mp4")
+    }
+
+    init() {
+        if let url = IntroModel.videoURL() {
+            player = AVPlayer(url: url)
+        } else {
+            player = nil
+        }
+    }
+
+    func start(_ cb: @escaping () -> Void) {
+        finishCb = cb
+        guard let player else { finish(); return }
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        obs = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
+                                                     object: player.currentItem, queue: .main) { [weak self] _ in
+            self?.finish()
+        }
+        player.play()
+        // страховка: если видео почему-то не доиграло, всё равно открываем меню
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.finish() }
+    }
+
+    func finish() {
+        if done { return }
+        done = true
+        player?.pause()
+        finishCb?()
+    }
+}
+
+struct IntroView: View {
+    let onFinish: () -> Void
+    @StateObject private var model = IntroModel()
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let p = model.player {
+                PlayerLayerView(player: p).ignoresSafeArea()
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { model.finish() }      // нажатие пропускает заставку
+        .onAppear { model.start(onFinish) }
+    }
+}
+
+final class PlayerUIView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+}
+
+struct PlayerLayerView: UIViewRepresentable {
+    let player: AVPlayer
+    func makeUIView(context: Context) -> PlayerUIView {
+        let v = PlayerUIView()
+        v.backgroundColor = .black
+        v.playerLayer.player = player
+        v.playerLayer.videoGravity = .resizeAspectFill
+        return v
+    }
+    func updateUIView(_ v: PlayerUIView, context: Context) {}
+}
+
+// MARK: - Оформление в стиле Liquid Glass
+
+enum Neon {
+    static let pink = Color(red: 1.0, green: 0.24, blue: 0.69)
+    static let hot = Color(red: 0.94, green: 0.2, blue: 0.62)
+    static let violet = Color(red: 0.55, green: 0.25, blue: 0.95)
+}
+
+/// Фон: тёмный с неоновыми «лентами» или светлый пастельный
+struct AuroraBackground: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let dark = scheme == .dark
+        let base = dark ? Color.black : Color(red: 0.98, green: 0.95, blue: 0.99)
+        ZStack {
+            base.ignoresSafeArea()
+            GeometryReader { geo in
+                let w = geo.size.width
+                let h = geo.size.height
+                Ellipse()
+                    .fill(Neon.hot.opacity(dark ? 0.55 : 0.32))
+                    .frame(width: w * 0.95, height: h * 0.16)
+                    .rotationEffect(.degrees(-35))
+                    .blur(radius: 48)
+                    .position(x: w * 0.95, y: h * 0.14)
+                Ellipse()
+                    .fill(Neon.violet.opacity(dark ? 0.40 : 0.22))
+                    .frame(width: w * 1.1, height: h * 0.15)
+                    .rotationEffect(.degrees(-30))
+                    .blur(radius: 56)
+                    .position(x: w * 0.02, y: h * 0.55)
+                Ellipse()
+                    .fill(Neon.pink.opacity(dark ? 0.35 : 0.25))
+                    .frame(width: w * 0.9, height: h * 0.14)
+                    .rotationEffect(.degrees(-32))
+                    .blur(radius: 52)
+                    .position(x: w * 0.95, y: h * 0.9)
+            }
+            .ignoresSafeArea()
+        }
+    }
+}
+
+/// Стеклянная панель: размытие, блик, светящаяся кромка
+struct GlassBackground: View {
+    var radius: CGFloat = 24
+    var tint: Color = Neon.pink
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let dark = scheme == .dark
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let sheen = LinearGradient(
+            colors: [Color.white.opacity(dark ? 0.16 : 0.55), Color.white.opacity(0.02), tint.opacity(dark ? 0.14 : 0.10)],
+            startPoint: .topLeading, endPoint: .bottomTrailing)
+        let rim = LinearGradient(
+            colors: [Color.white.opacity(dark ? 0.55 : 0.95), Color.white.opacity(0.06), tint.opacity(dark ? 0.45 : 0.35)],
+            startPoint: .topLeading, endPoint: .bottomTrailing)
+        shape
+            .fill(.ultraThinMaterial)
+            .overlay(shape.fill(sheen))
+            .overlay(shape.strokeBorder(rim, lineWidth: 1))
+            .shadow(color: tint.opacity(dark ? 0.22 : 0.18), radius: 16, x: 0, y: 8)
+    }
+}
+
+extension View {
+    func glass(_ radius: CGFloat = 24, tint: Color = Neon.pink) -> some View {
+        background(GlassBackground(radius: radius, tint: tint))
+    }
+}
+
+/// Основная кнопка: глянцевое розово-фиолетовое стекло со свечением
+struct GlassButtonStyle: ButtonStyle {
+    var enabled: Bool = true
+
+    func makeBody(configuration: Configuration) -> some View {
+        let fill = LinearGradient(colors: [Neon.pink.opacity(0.85), Neon.violet.opacity(0.65)], startPoint: .top, endPoint: .bottom)
+        let gloss = LinearGradient(colors: [Color.white.opacity(0.38), Color.white.opacity(0.0)], startPoint: .top, endPoint: .center)
+        let rim = LinearGradient(colors: [Color.white.opacity(0.85), Color.white.opacity(0.1), Neon.pink.opacity(0.7)], startPoint: .top, endPoint: .bottom)
+        configuration.label
+            .foregroundColor(enabled ? Color.white : Color.secondary)
+            .background(
+                ZStack {
+                    Capsule().fill(.ultraThinMaterial)
+                    if enabled {
+                        Capsule().fill(fill)
+                        Capsule().fill(gloss)
+                        Capsule().strokeBorder(rim, lineWidth: 1)
+                    } else {
+                        Capsule().fill(Color.gray.opacity(0.22))
+                        Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 1)
+                    }
+                }
+            )
+            .shadow(color: enabled ? Neon.pink.opacity(0.5) : Color.clear, radius: 12, x: 0, y: 5)
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
+    }
+}
+
+/// Лёгкая кнопка: прозрачное стекло с розовым текстом
+struct SoftGlassButtonStyle: ButtonStyle {
+    @Environment(\.colorScheme) private var scheme
+
+    func makeBody(configuration: Configuration) -> some View {
+        let dark = scheme == .dark
+        let rim = LinearGradient(colors: [Color.white.opacity(dark ? 0.5 : 0.9), Color.white.opacity(0.05), Neon.pink.opacity(0.4)],
+                                 startPoint: .topLeading, endPoint: .bottomTrailing)
+        configuration.label
+            .foregroundColor(dark ? Neon.pink : Neon.hot)
+            .background(
+                ZStack {
+                    Capsule().fill(.ultraThinMaterial)
+                    Capsule().strokeBorder(rim, lineWidth: 1)
+                }
+            )
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
+    }
+}
+
+struct GlassLabel: View {
+    let text: String
+    let icon: String
+    init(_ text: String, _ icon: String) { self.text = text; self.icon = icon }
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+            Text(text)
+        }
+        .font(.system(size: 17, weight: .semibold))
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 13)
+    }
+}
+
+struct StepBadge: View {
+    let n: Int
+    let active: Bool
+    var body: some View {
+        let on = AnyShapeStyle(LinearGradient(colors: [Neon.pink, Neon.hot], startPoint: .top, endPoint: .bottom))
+        let off = AnyShapeStyle(Color.gray.opacity(0.55))
+        Text("\(n)")
+            .font(.system(size: 15, weight: .bold))
+            .foregroundColor(.white)
+            .frame(width: 32, height: 32)
+            .background(Circle().fill(active ? on : off))
+            .overlay(Circle().strokeBorder(Color.white.opacity(0.5), lineWidth: 0.8))
+            .shadow(color: active ? Neon.pink.opacity(0.6) : Color.clear, radius: 6)
+    }
+}
+
+struct OKBadge: View {
+    var body: some View {
+        let green = LinearGradient(colors: [Color(red: 0.35, green: 0.9, blue: 0.5), Color(red: 0.1, green: 0.7, blue: 0.35)],
+                                   startPoint: .top, endPoint: .bottom)
+        Image(systemName: "checkmark")
+            .font(.system(size: 15, weight: .bold))
+            .foregroundColor(.white)
+            .frame(width: 32, height: 32)
+            .background(Circle().fill(green))
+            .overlay(Circle().strokeBorder(Color.white.opacity(0.6), lineWidth: 1))
+            .shadow(color: Color.green.opacity(0.65), radius: 8)
+    }
+}
+
+struct NeonTitle: View {
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        let dark = scheme == .dark
+        let core = dark ? Color(red: 1.0, green: 0.78, blue: 0.92) : Color(red: 0.93, green: 0.18, blue: 0.62)
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("Poch")
+                .font(.custom("SnellRoundhand-Black", size: 50))
+                .foregroundColor(core)
+                .shadow(color: Neon.hot.opacity(dark ? 1.0 : 0.5), radius: 2)
+                .shadow(color: Neon.hot.opacity(dark ? 0.9 : 0.35), radius: dark ? 8 : 5)
+                .shadow(color: Neon.hot.opacity(dark ? 0.7 : 0.2), radius: dark ? 18 : 10)
+            Text("Deck")
+                .font(.system(size: 34, weight: .bold))
+                .foregroundColor(.primary)
+        }
+    }
+}
+
+struct BuildPill: View {
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        Text("сборка 14")
+            .font(.caption2)
+            .foregroundColor(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(.ultraThinMaterial))
+            .overlay(Capsule().strokeBorder(Color.white.opacity(scheme == .dark ? 0.2 : 0.7), lineWidth: 0.8))
+    }
+}
+
+struct BounceIfNeeded: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.4, *) {
+            content.scrollBounceBehavior(.basedOnSize)
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Главный экран
 
 struct ContentView: View {
     @State private var key = Shared.loadSettings().apiKey
@@ -23,74 +333,25 @@ struct ContentView: View {
     private let picker = PickerBox()
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                VStack(spacing: 2) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("Poch")
-                            .font(.custom("SnellRoundhand-Black", size: 58))
-                            .foregroundColor(Color(red: 1.0, green: 0.84, blue: 0.94))
-                            .shadow(color: Color(red: 1.0, green: 0.15, blue: 0.65), radius: 2)
-                            .shadow(color: Color(red: 1.0, green: 0.15, blue: 0.65), radius: 6)
-                            .shadow(color: Color(red: 1.0, green: 0.15, blue: 0.65).opacity(0.8), radius: 14)
-                        Text("Deck").font(.largeTitle.bold())
+        ZStack {
+            AuroraBackground()
+            ScrollView {
+                VStack(spacing: 12) {
+                    VStack(spacing: 4) {
+                        NeonTitle()
+                        BuildPill()
                     }
-                    Text("сборка 13").font(.caption).foregroundColor(.secondary) }
-                card {
-                    if keyOK {
-                        HStack {
-                            Text("Проверка RoyaleAPI пройдена")
-                            Spacer()
-                            Image(systemName: "checkmark.circle.fill").foregroundColor(.green).font(.title)
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("Ключ API Clash Royale").font(.headline)
-                            SecureField("Вставь ключ", text: $key).textFieldStyle(.roundedBorder)
-                                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                            if !err.isEmpty { Text(err).foregroundColor(.red).font(.footnote) }
-                            Button(checking ? "Проверяю…" : "Проверить ключ") { check() }
-                                .buttonStyle(.borderedProminent).disabled(key.isEmpty || checking)
-                        }
-                    }
+                    keyCard
+                    siteCard
+                    launchCard
+                    modeCard
                 }
-                card {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("Поиск через сайт RoyaleAPI").font(.headline)
-                            Spacer()
-                            if cfOK { Image(systemName: "checkmark.circle.fill").foregroundColor(.green).font(.title) }
-                        }
-                        Text(cfOK ? "Проверка Cloudflare пройдена: ищем и игроков без клана."
-                                  : "Нужна для игроков без клана и точного поиска. Открой проверку, дождись сайта и нажми «Готово».")
-                            .font(.footnote).foregroundColor(.secondary)
-                        Button(cfOK ? "Пройти заново" : "Открыть проверку") { showWeb = true }.buttonStyle(.bordered)
-                    }
-                }
-                card {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Запуск помощника").font(.title3.bold())
-                        step(1, "Включите трансляцию экрана", active: keyOK)
-                        big(captured ? "Трансляция идёт" : "Включить трансляцию", "record.circle", on: keyOK && !captured) { picker.tap() }
-                        Divider()
-                        step(2, "Откройте окно колоды", active: captured)
-                        PiPHost().frame(height: 120).background(Color.black).cornerRadius(10)
-                        big("Открыть окно колоды", "rectangle.on.rectangle", on: captured) { PiPManager.shared.start() }
-                    }
-                }
-                card {
-                    HStack {
-                        Text("Выберите режим")
-                        Spacer()
-                        Picker("", selection: $mode) {
-                            ForEach(0..<Shared.modes.count, id: \.self) { Text(Shared.modes[$0]).tag($0) }
-                        }.pickerStyle(.menu).onChange(of: mode) { _ in save() }
-                    }
-                }
-                card { Text("Статус: " + status).font(.footnote).foregroundColor(.secondary) }
-            }.padding()
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 12)
+            }
+            .modifier(BounceIfNeeded())
         }
-        .background(Color(.systemGroupedBackground))
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
             let st = Shared.load()
             if captured && st.cards.isEmpty && st.status.hasPrefix("Жду начала") {
@@ -118,6 +379,120 @@ struct ContentView: View {
         }
     }
 
+    private var keyCard: some View {
+        Group {
+            if keyOK {
+                HStack {
+                    Text("Проверка RoyaleAPI пройдена").font(.system(size: 16, weight: .medium))
+                    Spacer()
+                    OKBadge()
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Ключ API Clash Royale").font(.headline)
+                    SecureField("Вставь ключ", text: $key)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Capsule().fill(.thinMaterial))
+                    if !err.isEmpty { Text(err).foregroundColor(.red).font(.footnote) }
+                    Button { check() } label: {
+                        Text(checking ? "Проверяю…" : "Проверить ключ")
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                    }
+                    .buttonStyle(GlassButtonStyle(enabled: !(key.isEmpty || checking)))
+                    .disabled(key.isEmpty || checking)
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glass()
+    }
+
+    private var siteCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Поиск через сайт RoyaleAPI").font(.system(size: 16, weight: .semibold))
+                Spacer()
+                if cfOK { OKBadge() }
+            }
+            Text(cfOK ? "Проверка Cloudflare пройдена: ищем и игроков без клана."
+                      : "Нужна для игроков без клана. Открой проверку, дождись сайта и нажми «Готово».")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button { showWeb = true } label: {
+                Text(cfOK ? "Пройти заново" : "Открыть проверку")
+                    .font(.system(size: 14, weight: .semibold))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 7)
+            }
+            .buttonStyle(SoftGlassButtonStyle())
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glass()
+    }
+
+    private var launchCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Запуск помощника").font(.system(size: 18, weight: .bold))
+            HStack(spacing: 10) {
+                StepBadge(n: 1, active: keyOK)
+                Button { picker.tap() } label: {
+                    GlassLabel(captured ? "Трансляция идёт" : "Включить трансляцию", "record.circle")
+                }
+                .buttonStyle(GlassButtonStyle(enabled: keyOK && !captured))
+                .disabled(!(keyOK && !captured))
+            }
+            HStack(spacing: 10) {
+                StepBadge(n: 2, active: captured)
+                Button { PiPManager.shared.start() } label: {
+                    GlassLabel("Открыть окно колоды", "rectangle.on.rectangle")
+                }
+                .buttonStyle(GlassButtonStyle(enabled: captured))
+                .disabled(!captured)
+            }
+            PiPHost()
+                .frame(height: 72)
+                .frame(maxWidth: .infinity)
+                .background(Color.black.opacity(0.85))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glass()
+    }
+
+    private var modeCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Выберите режим").font(.system(size: 16, weight: .medium))
+                Spacer()
+                Picker("", selection: $mode) {
+                    ForEach(0..<Shared.modes.count, id: \.self) { Text(Shared.modes[$0]).tag($0) }
+                }
+                .pickerStyle(.menu)
+                .tint(Neon.pink)
+                .onChange(of: mode) { _ in save() }
+            }
+            Divider().opacity(0.4)
+            Text("Статус: " + status)
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .lineLimit(3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glass()
+    }
+
     func save() {
         var st = Shared.loadSettings()
         st.apiKey = key
@@ -134,25 +509,6 @@ struct ContentView: View {
             catch { await MainActor.run { err = "Ключ не принят. Проверь токен и IP 45.79.218.79 в настройках ключа." } }
             await MainActor.run { keyOK = ok; checking = false }
         }
-    }
-
-    func card<C: View>(@ViewBuilder _ c: () -> C) -> some View {
-        c().padding(18).frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(.systemBackground)).cornerRadius(24)
-    }
-    func step(_ n: Int, _ t: String, active: Bool) -> some View {
-        HStack {
-            Text("\(n)").bold().foregroundColor(.white).frame(width: 34, height: 34)
-                .background(Circle().fill(active ? Color.blue : Color.gray))
-            Text(t).font(.headline).foregroundColor(active ? .primary : .gray)
-        }
-    }
-    func big(_ t: String, _ icon: String, on: Bool, _ a: @escaping () -> Void) -> some View {
-        Button(action: a) {
-            Label(t, systemImage: icon).font(.title3).frame(maxWidth: .infinity).padding(.vertical, 16)
-                .foregroundColor(on ? .white : .gray)
-                .background(Capsule().fill(on ? Color(red: 0.18, green: 0.27, blue: 0.6) : Color(.systemGray5)))
-        }.disabled(!on)
     }
 }
 
