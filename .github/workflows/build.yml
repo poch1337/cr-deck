@@ -16,12 +16,13 @@ jobs:
         run: |
           xcodebuild -project CRTracker.xcodeproj -scheme CRTracker -configuration Release \
             -sdk iphoneos -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGNING_IDENTITY=""
       - name: Package
         run: |
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/CRTracker.app Payload/
           APP=Payload/CRTracker.app
+          [ -f intro.mov ] && cp intro.mov $APP/intro.mov || true
           if [ -f icon.jpg ]; then
             sips -z 120 120 -s format png icon.jpg --out $APP/AppIcon60x60@2x.png
             sips -z 180 180 -s format png icon.jpg --out $APP/AppIcon60x60@3x.png
